@@ -1,0 +1,26 @@
+{
+  "name": "superagent-antigravity-plugin",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Antigravity native SuperAgent plugin with Gemini orchestrator, local Codex CLI & Gemini subagent workers, and MCP App console.",
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "build": "node scripts/build.mjs",
+    "install:plugin": "npm run build && powershell -NoProfile -ExecutionPolicy Bypass -File scripts/link-plugin.ps1"
+  },
+  "dependencies": {
+    "@modelcontextprotocol/ext-apps": "^1.7.5",
+    "@modelcontextprotocol/sdk": "^1.32.2",
+    "markdown-it": "^14.3.3",
+    "zod": "^3.25.76"
+  },
+  "devDependencies": {
+    "@types/markdown-it": "^14.2.0",
+    "@types/node": "^22.15.0",
+    "esbuild": "^0.28.2",
+    "typescript": "^5.8.3",
+    "vite": "^8.3.8",
+    "vite-plugin-singlefile": "^2.3.4"
+  }
+}

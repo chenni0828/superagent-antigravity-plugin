@@ -1,0 +1,6 @@
+{
+  "command": "node",
+  "args": ["../../dist/sidecars/completion-notifier.js"],
+  "restart_policy": "always",
+  "description": "Poll SuperAgent completion outbox and relay finished tickets back to their originating Antigravity conversation via agentapi."
+}

@@ -1,0 +1,17 @@
+{
+  "superagent-orchestrator-readonly": {
+    "enabled": true,
+    "PreToolUse": [
+      {
+        "matcher": "^(write_file|edit_file|write_to_file|replace_file_content|multi_replace_file_content|run_command|call_mcp_tool|(mcp_superagent_superagent-hub_)?superagent_(create_ticket|dispatch_codex|dispatch_gemini|approve_review|finalize_ticket|stop_ticket|archive_ticket))$",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "node ./dist/hooks/orchestrator-guard.js",
+            "timeout": 10
+          }
+        ]
+      }
+    ]
+  }
+}

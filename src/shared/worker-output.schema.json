@@ -1,0 +1,37 @@
+{
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "outcome",
+    "summary",
+    "question",
+    "verification_summary",
+    "changed_files"
+  ],
+  "properties": {
+    "outcome": {
+      "type": "string",
+      "enum": ["ready", "needs_input", "blocked", "out_of_scope"],
+      "description": "ready when task within mandate is complete; needs_input when user clarification/decision is required; blocked when environment/dependency prevents progress; out_of_scope when request exceeds ticket mandate."
+    },
+    "summary": {
+      "type": "string",
+      "description": "For a read-only report ticket, provide the full Markdown report with conclusions, evidence and locations. For a changes ticket, briefly summarize this turn's actions or findings."
+    },
+    "question": {
+      "type": ["string", "null"],
+      "description": "Concrete question for the human/orchestrator when outcome is needs_input, blocked, or out_of_scope; otherwise null."
+    },
+    "verification_summary": {
+      "type": ["string", "null"],
+      "description": "Commands run and verification results (typecheck, build, smoke tests), or null if none run yet."
+    },
+    "changed_files": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      },
+      "description": "Relative paths of files created or modified in the ticket worktree."
+    }
+  }
+}

@@ -1,0 +1,12 @@
+{
+  "name": "superagent",
+  "displayName": "SuperAgent",
+  "version": "0.1.0",
+  "description": "多引擎工单调度插件：由 Gemini 主调度拆解任务与审核代码，派发给本机 Codex CLI 或 Gemini 原生子代理在独立 worktree 中执行，并提供侧边进度看板。",
+  "logo": "assets/logo.svg",
+  "suggestedPrompts": [
+    "打开 SuperAgent 控制台并检查本机 Codex CLI 与可用执行者配置",
+    "用 SuperAgent 创建一张工单并在独立 git worktree 中交给 Codex 执行",
+    "查看当前 SuperAgent 工单进度、拉取完整 Diff 并审核交付"
+  ]
+}

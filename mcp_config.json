@@ -1,0 +1,12 @@
+{
+  "mcpServers": {
+    "superagent-hub": {
+      "command": "node",
+      "args": [
+        "${PLUGIN_ROOT}/dist/server/index.js",
+        "--data-dir",
+        "${PLUGIN_DATA}"
+      ]
+    }
+  }
+}
