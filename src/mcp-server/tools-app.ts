@@ -5,6 +5,7 @@ import { registerAppTool } from "@modelcontextprotocol/ext-apps/server";
 import type { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { z } from "zod";
 import { ALL_REASONING_EFFORTS } from "../registry/defaults.js";
+import { CODEX_SPEEDS } from "../shared/types.js";
 import {
   buildDashboardSnapshot,
   CONSOLE_RESOURCE_URI,
@@ -307,8 +308,9 @@ export function registerAppOnlyTools(
     "app_update_settings",
     {
       title: "更新全局运行设置",
-      description: "更新 Codex 沙箱与联网设置、默认工作区路径及并发上限。",
+      description: "更新新建 Codex 工单的速度、沙箱与联网设置、默认工作区路径及并发上限。",
       inputSchema: {
+        codexSpeed: z.enum(CODEX_SPEEDS).optional(),
         codexSandbox: z.enum(["workspace-write", "read-only"]).optional(),
         codexNetworkAccess: z.boolean().optional(),
         defaultWorkspaceRoot: z.string().optional(),

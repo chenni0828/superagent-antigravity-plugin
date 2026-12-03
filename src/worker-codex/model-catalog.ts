@@ -13,6 +13,12 @@ const modelPage = z.object({
     displayName: z.string().optional(),
     hidden: z.boolean().optional(),
     isDefault: z.boolean().optional(),
+    serviceTiers: z.array(z.object({
+      id: z.string(),
+      name: z.string().default(""),
+      description: z.string().default(""),
+    })).nullish(),
+    additionalSpeedTiers: z.array(z.string()).nullish(),
     defaultReasoningEffort: z.string().nullish(),
     supportedReasoningEfforts: z.array(z.object({
       reasoningEffort: z.string(),
@@ -94,6 +100,11 @@ export async function discoverCodexModels(executablePath: string): Promise<Model
         models.set(model, {
           id: model,
           label: entry.displayName?.trim() || model,
+          serviceTiers: entry.serviceTiers ?? entry.additionalSpeedTiers?.map(speed => ({
+            id: speed === "fast" ? "priority" : speed,
+            name: speed,
+            description: "",
+          })),
           supportedEfforts: [...efforts],
           effortDescriptions,
           defaultEffort: defaultEffort && isReasoningEffort(defaultEffort) && efforts.has(defaultEffort)

@@ -1,4 +1,4 @@
-import type { ReasoningEffort } from "../shared/types.js";
+import type { CodexSpeed, ReasoningEffort } from "../shared/types.js";
 
 export interface CodexSpawnSpec {
   command: string;
@@ -21,6 +21,7 @@ type CodexArgsOptions = {
   threadId?: string | null;
   model?: string | null;
   reasoningEffort?: ReasoningEffort | null;
+  codexSpeed?: CodexSpeed;
 } & ({ allowSubagents: true } | { allowSubagents: false; subagentFeature: SubagentFeature });
 
 export type BuildCodexCommandOptions = CodexArgsOptions & {
@@ -93,6 +94,12 @@ export function buildCodexArgs(opts: CodexArgsOptions): string[] {
 
   if (opts.reasoningEffort) {
     args.push("-c", `model_reasoning_effort="${opts.reasoningEffort}"`);
+  }
+
+  // Codex persists the tier on the thread, but reads the feature flag on every launch.
+  if (opts.codexSpeed === "fast") args.push("--enable", "fast_mode");
+  if (!isResume && opts.codexSpeed && opts.codexSpeed !== "inherit") {
+    args.push("-c", `service_tier="${opts.codexSpeed === "fast" ? "fast" : "default"}"`);
   }
 
   args.push("-c", `agents.enabled=${opts.allowSubagents}`);

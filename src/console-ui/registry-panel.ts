@@ -6,7 +6,7 @@ import type {
   WorkerEngine,
   WorkerProfile,
 } from "../shared/types.js";
-import { getModelCapability } from "../registry/defaults.js";
+import { getFastServiceTier, getModelCapability } from "../registry/defaults.js";
 import { modelEffortOptions, setEffortOptions, ultraSubagentsDisabled, workerSubagentsLabel } from "./model-options.js";
 import {
   button,
@@ -286,6 +286,20 @@ export class RegistryPanelController {
       update("codexSandbox", sbSelect.value as SuperAgentConfig["codexSandbox"]);
     });
 
+    const speedSelect = el("select");
+    speedSelect.add(new Option("跟随 Codex 配置", "inherit"));
+    speedSelect.add(new Option("标准", "standard"));
+    speedSelect.add(new Option("快速（Fast）", "fast"));
+    speedSelect.value = draft.codexSpeed;
+    speedSelect.addEventListener("change", () => {
+      update("codexSpeed", speedSelect.value as SuperAgentConfig["codexSpeed"]);
+    });
+    const speedHint = el("p", "muted", "速度在首次启动 Codex 线程时生效。追问沿用原线程的速度。快速模式可能消耗更多额度。");
+    speedHint.id = "codex-speed-hint";
+    speedSelect.setAttribute("aria-describedby", speedHint.id);
+    const speedField = el("div", "field");
+    speedField.append(field("新建 Codex 工单的速度", speedSelect), speedHint);
+
     const wsInput = el("input");
     wsInput.type = "text";
     wsInput.value = draft.defaultWorkspaceRoot;
@@ -297,7 +311,8 @@ export class RegistryPanelController {
     const grid = el("div", "field-grid");
     grid.append(
       field("Codex 工单写入权限", sbSelect),
-      field("默认仓库路径", wsInput)
+      field("默认仓库路径", wsInput),
+      speedField
     );
     const flags = el("div", "flag-row");
     flags.append(
@@ -544,10 +559,30 @@ export class RegistryPanelController {
         modelSelect.add(saved);
       }
       modelSelect.value = draft.model;
+      const speedHint = el("p", "muted");
+      speedHint.id = `codex-speed-model-${profile.id}`;
+      speedHint.setAttribute("role", "status");
+      modelSelect.setAttribute("aria-describedby", speedHint.id);
+      const showModelSpeed = () => {
+        const model = getModelCapability(draft.model, snapshot.modelCatalog);
+        const fast = getFastServiceTier(model);
+        const label = draft.model ? "所选模型" : model ? `目录默认模型 ${model.label || model.id}` : "默认模型";
+        if (fast) {
+          speedHint.textContent = `${label}支持快速模式。${fast.description}`;
+        } else if (fast === null) {
+          speedHint.textContent = draft.model && snapshot.config.codexSpeed === "fast"
+            ? `${label}不支持快速模式，新工单会使用标准档。`
+            : `${label}不支持快速模式。`;
+        } else {
+          speedHint.textContent = `当前模型目录未提供${label}的快速模式信息。`;
+        }
+      };
+      showModelSpeed();
       modelSelect.addEventListener("change", () => {
         draft.model = modelSelect.value;
         if (!validEffort(snapshot.modelCatalog)) draft.reasoningEffort = null;
         syncEffortOptions();
+        showModelSpeed();
         markProfileDirty();
       });
 
@@ -556,7 +591,7 @@ export class RegistryPanelController {
         field("执行模型", modelSelect),
         field("推理档位", effortSelect)
       );
-      form.append(grid, effortError);
+      form.append(grid, speedHint, effortError);
       flags.append(checkbox(workerSubagentsLabel, draft.allowSubagents, (checked) => {
         draft.allowSubagents = checked;
         syncEffortOptions();

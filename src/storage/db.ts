@@ -40,8 +40,8 @@ export class SuperAgentDatabase {
     try {
       this.withTransaction(() => {
         const version = Number(this.db.prepare("PRAGMA user_version").get()!.user_version);
-        if (version > 3) throw new Error(`不支持的数据库版本 ${version}`);
-        if (version === 3) return;
+        if (version > 4) throw new Error(`不支持的数据库版本 ${version}`);
+        if (version === 4) return;
         if (version === 0) {
           this.upgradeLegacySchema();
           this.migrateLifecycle();
@@ -55,13 +55,14 @@ export class SuperAgentDatabase {
             WHERE deliverable_kind='changes' AND coding_guidelines IS NULL`).run(DEFAULT_CODING_GUIDELINES);
           this.db.exec("UPDATE ticket_followups SET status='delivered' WHERE status='consumed'");
         }
-        this.db.exec(`
+        if (version < 3) this.db.exec(`
           UPDATE ticket_runs SET wait_strategy='host' WHERE engine='gemini_subagent' AND wait_strategy!='host';
           UPDATE ticket_followups SET wait_strategy='host' WHERE wait_strategy!='host'
             AND ticket_id IN (SELECT id FROM tickets WHERE engine='gemini_subagent');
         `);
+        this.ensureColumn("tickets", "codex_thread_speed", "TEXT NOT NULL DEFAULT 'inherit'");
         if (this.db.prepare("PRAGMA foreign_key_check").get()) throw new Error("工单迁移外键校验失败");
-        this.db.exec("PRAGMA user_version = 3");
+        this.db.exec("PRAGMA user_version = 4");
       });
     } finally {
       this.db.exec("PRAGMA foreign_keys = ON");

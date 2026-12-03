@@ -9,6 +9,7 @@ import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import type {
   BaselineMode,
+  CodexSpeed,
   DelegationEvent,
   DeliveryResult,
   FollowupRecord,
@@ -96,6 +97,7 @@ function mapTicketRow(row: Record<string, unknown>): TicketRecord {
       ? (String(row.sandbox_mode) as "workspace-write" | "read-only")
       : null,
     codexThreadId: row.codex_thread_id ? String(row.codex_thread_id) : null,
+    codexThreadSpeed: row.codex_thread_speed as CodexSpeed,
     geminiSubagentId: row.gemini_subagent_id ? String(row.gemini_subagent_id) : null,
     geminiSubagentState: (row.gemini_subagent_state
       ? String(row.gemini_subagent_state)
@@ -236,6 +238,7 @@ export interface BeginRunInput {
   isHumanFollowup: boolean;
   config: SuperAgentConfig;
   sandboxMode: "workspace-write" | "read-only" | null;
+  codexSpeedNote?: string;
   model: string | null;
   reasoningEffort: ReasoningEffort | null;
   allowSubagents: boolean;
@@ -793,7 +796,7 @@ export class TicketService {
         "run_started",
         ticket.engine === "gemini_subagent"
           ? `启动 Gemini 子代理轮次 ${runId}（槽位=${slotType}, 模式=${ticket.geminiWorkspaceMode ?? "share"}）`
-          : `启动执行轮次 ${runId}（槽位=${slotType}, 沙箱=${input.sandboxMode ?? "default"}, 推理=${input.reasoningEffort ?? "default"}, 委派=${input.allowSubagents ? "开" : "关"}）`,
+          : `启动执行轮次 ${runId}（槽位=${slotType}, 沙箱=${input.sandboxMode ?? "default"}, 推理=${input.reasoningEffort ?? "default"}, 委派=${input.allowSubagents ? "开" : "关"}）${input.codexSpeedNote ? " " + input.codexSpeedNote : ""}`,
         now
       );
 
@@ -820,13 +823,14 @@ export class TicketService {
   public attachCodexThreadId(
     ticketId: string,
     runId: string,
-    threadId: string
+    threadId: string,
+    speed: CodexSpeed
   ): void {
     const now = new Date().toISOString();
     this.storage.withTransaction(() => {
       const ticket = this.getTicketOrThrow(ticketId);
       const run = this.getRun(runId);
-      if (!run || run.status !== "running") {
+      if (!run || run.ticketId !== ticketId || run.status !== "running") {
         return;
       }
       this.storage.db
@@ -835,9 +839,9 @@ export class TicketService {
       if (ticket.activeRunId === runId || !ticket.codexThreadId) {
         this.storage.db
           .prepare(
-            "UPDATE tickets SET codex_thread_id = ?, updated_at = ? WHERE id = ?"
+            "UPDATE tickets SET codex_thread_id = ?, codex_thread_speed = ?, updated_at = ? WHERE id = ?"
           )
-          .run(threadId, now, ticketId);
+          .run(threadId, speed, now, ticketId);
       }
       this.insertEvent(
         ticketId,

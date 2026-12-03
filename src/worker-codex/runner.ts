@@ -7,7 +7,9 @@ import { promisify } from "node:util";
 import type {
   CodexCandidate,
   CodexProbeResult,
+  CodexSpeed,
   FollowupRecord,
+  ModelCapability,
   ModelCatalogStatus,
   ReasoningEffort,
   TicketRecord,
@@ -15,7 +17,7 @@ import type {
 } from "../shared/types.js";
 import type { SuperAgentDatabase } from "../storage/db.js";
 import type { RegistryStore } from "../registry/store.js";
-import { validateReasoningEffortForModel } from "../registry/defaults.js";
+import { getFastServiceTier, getModelCapability, validateReasoningEffortForModel } from "../registry/defaults.js";
 import { isProcessAlive } from "../ticket/concurrency.js";
 import type { TicketService } from "../ticket/service.js";
 import { verifyExistingWorktree, verifyReportWorktree } from "../workspace/worktree.js";
@@ -59,6 +61,14 @@ interface CatalogRequest {
   expires: number;
   result: Promise<ModelCatalogStatus>;
   status?: ModelCatalogStatus;
+}
+
+function selectCodexSpeed(preference: CodexSpeed, model?: ModelCapability): { speed: CodexSpeed; note: string } {
+  if (preference === "fast" && model && getFastServiceTier(model) === null) {
+    return { speed: "standard", note: `模型目录未列出 ${model.id} 的快速档，本轮请求标准档` };
+  }
+  const notes = { inherit: "跟随 CLI 速度设置", standard: "请求标准档", fast: "请求快速档" };
+  return { speed: preference, note: notes[preference] };
 }
 
 export interface DispatchCodexInput {
@@ -303,6 +313,13 @@ export class CodexWorkerRunner {
     const config = this.registry.getConfig();
     const sandbox = ticket.deliverableKind === "report" ? "read-only" : config.codexSandbox;
     const isResume = Boolean(ticket.codexThreadId);
+    // An inherited model can be overridden by the ticket worktree's Codex configuration.
+    const explicitModel = !isResume && config.codexSpeed === "fast" && model
+      ? getModelCapability(model, this.registry.getModelCatalog())
+      : undefined;
+    const speedRequest = isResume
+      ? { speed: ticket.codexThreadSpeed, note: "续跑沿用线程速度" }
+      : selectCodexSpeed(config.codexSpeed, explicitModel);
 
     // Prevent silently resuming a writable thread after global sandbox was tightened to read-only.
     if (
@@ -329,6 +346,7 @@ export class CodexWorkerRunner {
       outputSchemaPath: this.outputSchemaPath,
       outputLastMessagePath: lastMsgPath,
       threadId: ticket.codexThreadId,
+      codexSpeed: speedRequest.speed,
       model: model || null,
       reasoningEffort,
       ...(allowSubagents ? { allowSubagents } : {
@@ -355,6 +373,7 @@ export class CodexWorkerRunner {
       isHumanFollowup: input.isHumanFollowup,
       config,
       sandboxMode: sandbox,
+      codexSpeedNote: speedRequest.note,
       model: model || null,
       reasoningEffort,
       allowSubagents,
@@ -392,7 +411,7 @@ export class CodexWorkerRunner {
 
     const parser = new CodexJsonlParser({
       onThreadStarted: (tid) => {
-        this.tickets.attachCodexThreadId(ticket.id, run.runId, tid);
+        this.tickets.attachCodexThreadId(ticket.id, run.runId, tid, speedRequest.speed);
       },
       onLog: (level, kind, message) => {
         this.tickets.appendEvent(ticket.id, run.runId, level, kind, message);

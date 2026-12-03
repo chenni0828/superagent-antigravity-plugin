@@ -4,6 +4,9 @@ export type BaselineMode = "head" | "working_tree" | "ref";
 export type GeminiWorkspaceMode = "share" | "branch";
 export type GeminiSubagentState = "none" | "running" | "idle" | "killed";
 
+export const CODEX_SPEEDS = ["inherit", "standard", "fast"] as const;
+export type CodexSpeed = (typeof CODEX_SPEEDS)[number];
+
 export type ReasoningEffort =
   | "none"
   | "minimal"
@@ -45,6 +48,7 @@ export interface WorkerStructuredOutput {
 export interface ModelCapability {
   id: string;
   label: string;
+  serviceTiers?: Array<{ id: string; name: string; description: string }>;
   supportedEfforts: ReasoningEffort[];
   effortDescriptions?: Partial<Record<ReasoningEffort, string>>;
   defaultEffort: ReasoningEffort | null;
@@ -75,6 +79,7 @@ export interface WorkerProfile {
 export interface SuperAgentConfig {
   autoRelayOnComplete: boolean;
   codexExecutable: string;
+  codexSpeed: CodexSpeed;
   codexSandbox: "workspace-write" | "read-only";
   codexNetworkAccess: boolean;
   maxNormalConcurrency: number;
@@ -137,6 +142,7 @@ export interface TicketRecord {
   branchName: string | null;
   sandboxMode: "workspace-write" | "read-only" | null;
   codexThreadId: string | null;
+  codexThreadSpeed: CodexSpeed;
   geminiSubagentId: string | null;
   geminiSubagentState: GeminiSubagentState;
   geminiWorkspaceMode: GeminiWorkspaceMode | null;

@@ -1,6 +1,7 @@
 import { withdrawNotifications } from "../notification/outbox.js";
 import fs from "node:fs";
 import path from "node:path";
+import { CODEX_SPEEDS } from "../shared/types.js";
 import type {
   GeminiWorkspaceMode,
   ModelCapability,
@@ -229,6 +230,13 @@ export class RegistryStore {
 
       if (patch.codexNetworkAccess !== undefined) {
         next.codexNetworkAccess = patch.codexNetworkAccess;
+      }
+
+      if (patch.codexSpeed !== undefined) {
+        if (!CODEX_SPEEDS.includes(patch.codexSpeed)) {
+          throw new Error(`不支持的 Codex 速度档位 ${patch.codexSpeed}`);
+        }
+        next.codexSpeed = patch.codexSpeed;
       }
 
       if (patch.maxNormalConcurrency !== undefined) {

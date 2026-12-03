@@ -30,6 +30,7 @@ export function routingProfile(p: WorkerProfile) {
 
 export const DEFAULT_CONFIG: SuperAgentConfig = {
   codexExecutable: "",
+  codexSpeed: "inherit",
   codexSandbox: "workspace-write",
   codexNetworkAccess: true,
   maxNormalConcurrency: 3,
@@ -77,6 +78,12 @@ export function getModelCapability(
   if (normalized) return catalog.find((item) => item.id === normalized);
   const defaults = catalog.filter((item) => item.isDefault);
   return defaults.length === 1 ? defaults[0] : undefined;
+}
+
+/** A missing tier list means the CLI hasn't reported capabilities for this model. */
+export function getFastServiceTier(model?: ModelCapability) {
+  if (!model?.serviceTiers) return undefined;
+  return model.serviceTiers.find(tier => tier.id === "priority") ?? null;
 }
 
 export function validateReasoningEffortForModel(
