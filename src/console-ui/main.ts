@@ -1,676 +1,302 @@
-import type { previewLifecycle } from "../ticket/lifecycle.js";
-import {
-  App,
-  applyDocumentTheme,
-  applyHostStyleVariables,
-} from "@modelcontextprotocol/ext-apps";
+import { App, applyDocumentTheme, applyHostStyleVariables } from "@modelcontextprotocol/ext-apps";
 import { z } from "zod/v4";
 import type { DashboardSnapshot } from "../mcp-server/context.js";
 import type { FileDiffPage, TicketRecord } from "../shared/types.js";
-import { ComposerController, formatRoutingParameters } from "./composer.js";
+import type { PanelSurface } from "../mcp-server/panel-scope.js";
 import { RegistryPanelController, type SettingsGroup } from "./registry-panel.js";
-import { TicketBoardController, type FollowupPreview } from "./ticket-board.js";
-import { hasCurrentDelivery, ticketStage, ticketStatusLabel } from "./ticket-stage.js";
-import { el, button, checkbox } from "./dom.js";
+import { TicketBoardController } from "./ticket-board.js";
+import { button, el } from "./dom.js";
+import { timeElement } from "./local-time.js";
+import type { EventPage } from "../mcp-server/panel-events.js";
 
-const app = new App({ name: "SuperAgent Console", version: "0.1.0" }, {});
+const app = new App({ name: "SuperAgent", version: "0.1.0" }, {});
+const flowView = document.querySelector<HTMLElement>("#flow-view")!;
+const settingsView = document.querySelector<HTMLElement>("#settings-view")!;
+const scopeLabel = document.querySelector<HTMLElement>("#scope-label")!;
+const operations = document.querySelector<HTMLElement>("#operations-mount")!;
+const toast = document.querySelector<HTMLElement>("#toast")!;
+const topbar = document.querySelector<HTMLElement>(".topbar")!;
+let surface: PanelSurface = "side";
+let scopeToken = "";
+let view: "workflow" | "settings" = "workflow";
+let settings: SettingsGroup = "profiles";
+let snapshot: DashboardSnapshot | null = null;
+let revision: string | undefined;
+let timer: number | undefined;
+let epoch = 0;
+let refreshPending = false;
+let refreshRunning = false;
+let foregroundPending = false;
+let requestedEnhanced = false;
+let evidenceSampleAt = 0;
 
-let currentSnapshot: DashboardSnapshot | null = null;
-let selectedTicketId: string | null = null;
-type Tab = "execution" | "settings";
-let activeTab: Tab = "execution";
-const detailHistory: Array<string | null> = [];
-let userNavigated = false;
-let pollTimer: number | null = null;
-let pollInFlight = false;
-let pendingRefresh = false;
-let pendingRefreshBackground = true;
-let lastSampledAt = 0;
-
-const toastEl = document.getElementById("toast")!;
-const tabs = Array.from(document.querySelectorAll<HTMLButtonElement>('[role="tab"]'));
-const notices = document.getElementById("work-notices")!;
-const activity = document.querySelector<HTMLButtonElement>("#activity")!;
-const composerMount = document.getElementById("composer-mount")!;
-const boardMount = document.getElementById("board-mount")!;
-const registryMount = document.getElementById("registry-mount")!;
-
-function showToast(message: string, isError = false): void {
-  toastEl.textContent = message;
-  toastEl.className = `toast${isError ? " error" : ""}`;
-  window.setTimeout(() => {
-    if (toastEl.textContent === message) {
-      toastEl.className = "toast hidden";
-    }
-  }, 4500);
+function message(text: string, error = false) {
+  toast.textContent = text;
+  toast.className = "toast" + (error ? " error" : "");
+  window.setTimeout(() => { if (toast.textContent === text) toast.className = "toast hidden"; }, 4500);
 }
 
-function canSendMessage(): boolean {
-  return Boolean(app.getHostCapabilities()?.message);
-}
-
-function extractToolErrorMessage(
-  res: { content?: Array<{ type: string; text?: string }> },
-  fallback: string
-): string {
-  const firstText = res.content?.find(
-    (item) => item.type === "text" && typeof item.text === "string" && item.text.trim()
-  )?.text;
-  return firstText?.trim() || fallback;
-}
-
-async function callServerToolStrict(
-  name: string,
-  args: Record<string, unknown>
-) {
-  const res = await app.callServerTool({ name, arguments: args });
-  if (res.isError) {
-    throw new Error(
-      extractToolErrorMessage(
-        res as { content?: Array<{ type: string; text?: string }> },
-        `工具 ${name} 执行失败`
-      )
-    );
+async function call(name: string, args: Record<string, unknown> = {}) {
+  const result = await app.callServerTool({ name, arguments: args });
+  if (result.isError) {
+    const explanation = result.content?.find(c => c.type === "text");
+    throw new Error(explanation?.text ?? "操作失败，请刷新后重试。");
   }
-  return res;
+  return result;
 }
 
-async function sendMessageToOrchestrator(text: string): Promise<void> {
-  if (!canSendMessage()) {
-    throw new Error("当前视图未绑定对话，无法直接发送给主调度");
-  }
-  const res = await app.sendMessage({
-    role: "user",
-    content: [{ type: "text", text }],
-  });
-  if (res?.isError) {
-    throw new Error("宿主拒绝了发送消息，请确认当前处于有效对话的辅助面板中");
-  }
-}
-
-let attachedDispatchId: string | null = null;
-const composer = new ComposerController(composerMount, {
-  onAttach: async (payload) => {
-    const id = `D-${crypto.randomUUID()}`;
-    const content = formatRoutingParameters(id, payload);
-    if (!app.getHostCapabilities()?.updateModelContext?.text) {
-      attachedDispatchId = null;
-      return content;
-    }
-    await app.updateModelContext({ content: [{ type: "text", text: content }] });
-    attachedDispatchId = id;
-    scheduleNextPoll();
-    return null;
-  },
-  onClear: async () => {
-    if (attachedDispatchId && app.getHostCapabilities()?.updateModelContext?.text) {
-      await app.updateModelContext({ content: [] });
-    }
-    attachedDispatchId = null;
-  },
-});
-
-const board = new TicketBoardController(boardMount, {
-  onLifecycle: async (ticketId, action) => {
-    try {
-      const args = { ticketId, action };
-      const preview = (await callServerToolStrict("app_preview_ticket_cleanup", args)).structuredContent as ReturnType<typeof previewLifecycle>;
-      const dialog = el("dialog", "cleanup-dialog");
-      const deleting = action === "delete";
-      const title = (deleting ? "删除 " : "归档 ") + ticketId;
-      dialog.setAttribute("aria-label", title);
-      dialog.append(el("h2", undefined, title));
-      const { state } = preview;
-      const lines = [`改动 ${state.files} 个文件 · 未跟踪 ${state.untracked} · 忽略项 ${state.ignoredCount} · 额外提交 ${state.commits}`];
-      if (deleting) lines.push("清除工单、轮次、事件、追问及通知", ...preview.localFiles);
-      if (preview.worktree) lines.push((state.external || state.problem || !deleting && preview.dirty ? "保留工作副本 " : "清理工作副本 ") + preview.worktree);
-      if (state.problem) lines.push(state.problem);
-      if (state.baseRef) lines.push("临时引用 " + state.baseRef);
-      if (preview.branch && preview.branch !== preview.deliveredBranch) lines.push("工单分支 " + preview.branch + "（仅清理空分支）");
-      if (preview.deliveredBranch) lines.push("保留交付分支 " + preview.deliveredBranch);
-      if (preview.artifact) lines.push("保留 Artifact " + preview.artifact);
-      dialog.append(el("pre", undefined, lines.join("\n")));
-      let discard = false, deleteBranch = false;
-      if (!deleting && preview.dirty && !state.problem) dialog.append(checkbox("丢弃改动并清理", false, v => { discard = v; }));
-      if (deleting && preview.canDeleteBranch) dialog.append(checkbox("同时删除交付分支", false, v => { deleteBranch = v; }));
-      const cancel = button("取消"), confirm = button(deleting ? "确认删除" : "确认归档", "btn btn-warn");
-      cancel.autofocus = true;
-      cancel.onclick = () => dialog.close();
-      confirm.onclick = async () => {
-        confirm.disabled = true;
-        try {
-          const response = await callServerToolStrict("app_confirm_ticket_cleanup", { ...args, token: preview.token, discard, deleteBranch });
-          const result = response.structuredContent as { pending: string[] };
-          showToast(result.pending.length ? title + " · 待清理：" + result.pending.join("、") : title + "完成");
-          if (deleting) selectedTicketId = null;
-          dialog.close();
-          await refreshDashboard();
-        } catch (error) { dialog.close(); showToast((error as Error).message, true); }
-      };
-      dialog.append(cancel, confirm);
-      document.body.append(dialog);
-      dialog.onclose = () => dialog.remove();
-      dialog.showModal();
-    } catch (error) { showToast((error as Error).message, true); }
-  },
-  onAttachTicket: (ticketId) => composer.selectTicket(ticketId),
-  onSelectTicket: openTicket,
-  onBack: () => {
-    navigate("execution", detailHistory.pop() ?? null);
-  },
-  onRefresh: () => {
-    void refreshDashboard();
-  },
-  onListChange: () => { void refreshDashboard(true); },
-  onStopTicket: async (ticket: TicketRecord) => {
-    try {
-      if (ticket.engine === "gemini_subagent" && ticket.status === "running") {
-        await sendMessageToOrchestrator(
-          `[SuperAgent 调度请求] 请停止 Gemini 工单 ${ticket.id}，保留未保存改动。`
-        );
-        showToast(`已通知主调度终止 Gemini 工单 ${ticket.id}`);
-        return;
-      }
-      const res = await callServerToolStrict("app_ticket_action", {
-        ticketId: ticket.id,
-        action: "stop",
-        ...(ticket.status === "queued" ? { expectedStatus: "queued" } : {}),
-      });
-      const content = res.structuredContent as { unsavedWorkWarning?: string | null } | undefined;
-      showToast(content?.unsavedWorkWarning || (ticket.status === "queued" ? `已取消 ${ticket.id} 的等待` : `已停止工单 ${ticket.id}`));
-      void refreshDashboard();
-    } catch (err: unknown) {
-      showToast(`停止失败: ${(err as Error).message}`, true);
-      void refreshDashboard();
-    }
-  },
-  onDirectFollowup: async (ticket: TicketRecord, prompt: string) => {
-    try {
-      const res = await callServerToolStrict("app_ticket_action", {
-        ticketId: ticket.id,
-        action: "followup",
-        prompt,
-      });
-      const content = res.structuredContent as { mode?: string } | undefined;
-      showToast(
-        content?.mode === "queued_followup"
-          ? `追问已入队，待 ${ticket.id} 当前轮次结束后自动恢复`
-          : `已恢复执行工单 ${ticket.id}`
-      );
-      void refreshDashboard();
-      return true;
-    } catch (err: unknown) {
-      showToast(`追问失败: ${(err as Error).message}`, true);
-      return false;
-    }
-  },
-  onAskOrchestratorReview: async (ticket, runId) => {
-    try {
-      await sendMessageToOrchestrator(`[SuperAgent 调度请求] 请审核 ${ticket.id} ${runId ?? ""} 的改动。`);
-      showToast(`已通知主调度审核 ${ticket.id}`);
-    } catch (err: unknown) {
-      showToast(`通知主调度失败: ${(err as Error).message}`, true);
-    }
-  },
-  onDraftOutOfScopeTicket: async (ticket, runId) => {
-    try {
-      await sendMessageToOrchestrator(`[SuperAgent 调度请求] 请根据 ${ticket.id} ${runId ?? ""} 的超范围问题起草新工单授权。`);
-      showToast("已请主调度起草新工单");
-    } catch (err: unknown) {
-      showToast(`通知主调度失败: ${(err as Error).message}`, true);
-    }
-  },
-  onAskOrchestratorFinalize: async (ticket, reportRunId) => {
-    try {
-      if (ticket.deliverableKind === "report") {
-        if (ticket.status === "archived") {
-          await sendMessageToOrchestrator(`[SuperAgent 调度请求] 请重试清理报告工单 ${ticket.id} 的工作副本。`);
-          showToast(`已通知主调度重试清理 ${ticket.id}`);
-          return;
-        }
-        await sendMessageToOrchestrator(`[SuperAgent 调度请求] 请交付 ${ticket.id} 轮次 ${reportRunId} 的原生报告并清理工作副本。`);
-        showToast(`已通知主调度生成 ${ticket.id} 的报告`);
-        return;
-      }
-      const alreadyDelivered = hasCurrentDelivery(ticket);
-      const instruction = alreadyDelivered ? "清理已交付的工作副本" : "将成果保存到工单分支";
-      await sendMessageToOrchestrator(`[SuperAgent 调度请求] 请为 ${ticket.id} ${instruction}。`);
-      showToast(`已通知主调度收尾交付 ${ticket.id}`);
-    } catch (err: unknown) {
-      showToast(`通知主调度失败: ${(err as Error).message}`, true);
-    }
-  },
-  onOpenFileInAuxPane: async (fileUri: string) => {
-    try {
-      const result = await app.request(
-        {
-          method: "com.google.antigravity/toggle-aux-pane",
-          params: { tabType: "fileView", uri: fileUri },
-        } as unknown as Parameters<typeof app.request>[0],
-        z.object({ isError: z.boolean().optional() }).passthrough()
-      );
-      if (result.isError) {
-        showToast("当前视图无法在侧栏打开该文件", true);
-      }
-    } catch {
-      showToast("预览未能打开。报告可在原对话 Overview → Artifacts 查看", true);
-    }
-  },
-  onLoadFileDiff: async (ticketId, filePath, offsetLines, offsetChars) => {
-    try {
-      const res = await callServerToolStrict("app_get_file_diff", {
-        ticketId,
-        filePath,
-        offsetLines,
-        offsetChars,
-        limitLines: 160,
-      });
-      return (res.structuredContent as unknown as FileDiffPage) ?? null;
-    } catch (err: unknown) {
-      showToast(`加载 Diff 失败: ${(err as Error).message}`, true);
-      return null;
-    }
-  },
-  onReplayFollowup: async (ticket, followupId) => {
-    try {
-      await callServerToolStrict("app_ticket_action", { ticketId: ticket.id, action: "replay_followup", followupId });
-      if (ticket.engine === "gemini_subagent" && ticket.status !== "running" && canSendMessage()) {
-        await sendMessageToOrchestrator(`[SuperAgent 调度请求] 请为 ${ticket.id} 重放追问 #${followupId}。`);
-      }
-      showToast("追问已重新排队");
-    } catch (error) {
-      showToast((error as Error).message, true);
-    }
-    await refreshDashboard();
-  },
-  onListTicketFollowups: async (ticketId) => {
-    try {
-      const res = await callServerToolStrict("app_list_ticket_followups", { ticketId });
-      return (res.structuredContent as { followups: FollowupPreview[] }).followups;
-    } catch (error) {
-      showToast(`读取排队追问失败: ${(error as Error).message}`, true);
-      return null;
-    }
-  },
-});
-
-const registryPanel = new RegistryPanelController(registryMount, {
-  onProbeCodex: async () => {
-    try {
-      await callServerToolStrict("app_probe_codex", {});
-      showToast("已完成本机 Codex CLI 探测");
-      await refreshDashboard();
-      return true;
-    } catch (err: unknown) {
-      showToast(`探测失败: ${(err as Error).message}`, true);
-      return false;
-    }
-  },
-  onSelectCodexCandidate: async (candidatePath) => {
-    try {
-      await callServerToolStrict("app_select_codex_candidate", {
-        candidatePath,
-      });
-      showToast("已更新 Codex 可执行路径");
-      await refreshDashboard();
-      return true;
-    } catch (err: unknown) {
-      showToast(`切换失败: ${(err as Error).message}`, true);
-      return false;
-    }
-  },
-  onCreateProfile: async (profile) => {
-    try {
-      await callServerToolStrict(
-        "app_create_profile",
-        profile as unknown as Record<string, unknown>
-      );
-      showToast(`已创建执行者 ${profile.id}`);
-      await refreshDashboard(false);
-      return true;
-    } catch (err: unknown) {
-      showToast(`创建失败: ${(err as Error).message}`, true);
-      return false;
-    }
-  },
-  onDeleteProfile: async (profileId) => {
-    try {
-      await callServerToolStrict("app_delete_profile", { id: profileId });
-      showToast(`已删除执行者 ${profileId}`);
-      await refreshDashboard(false);
-      return true;
-    } catch (err: unknown) {
-      showToast(`删除失败: ${(err as Error).message}`, true);
-      return false;
-    }
-  },
-  onSaveProfile: async (profile) => {
-    try {
-      await callServerToolStrict(
-        "app_save_profile",
-        profile as unknown as Record<string, unknown>
-      );
-      showToast(`已保存执行者 ${profile.id}`);
-      registryPanel.clearDraft(profile.id);
-      await refreshDashboard(false);
-      return true;
-    } catch (err: unknown) {
-      showToast(`保存失败: ${(err as Error).message}`, true);
-      return false;
-    }
-  },
-  onCleanSessions: async () => {
-    try {
-      const result = await callServerToolStrict("app_clean_sessions", {});
-      showToast("已清理 " + result.structuredContent?.count + " 个过期会话");
-      await refreshDashboard();
-    } catch (error) { showToast((error as Error).message, true); }
-  },
-  onSessionBypass: async (conversationId, bypass) => {
-    try {
-      await callServerToolStrict("app_set_session_bypass", { conversationId, bypass });
-    } catch (error) {
-      showToast((error as Error).message, true);
-    }
-    await refreshDashboard();
-  },
-  onSaveSettings: async (settings) => {
-    try {
-      await callServerToolStrict(
-        "app_update_settings",
-        settings as unknown as Record<string, unknown>
-      );
-      showToast("已保存全局运行设置");
-      registryPanel.clearDraft("global");
-      await refreshDashboard(false);
-      return true;
-    } catch (err: unknown) {
-      showToast(`保存失败: ${(err as Error).message}`, true);
-      return false;
-    }
-  },
-});
-
-function openTicket(id: string): void {
-  if (id === selectedTicketId && activeTab === "execution") {
-    void refreshDashboard();
-    return;
-  }
-  if (!isWide()) detailHistory.push(selectedTicketId);
-  navigate("execution", id);
-}
-
-function navigate(tab: Tab, id: string | null): void {
-  userNavigated = true;
-  const switched = tab !== activeTab;
-  activeTab = tab;
-  selectedTicketId = id;
-  syncNavigation();
-  if (switched) window.scrollTo(0, 0);
-  renderAll();
-  if (switched || tab === "execution" && id) void refreshDashboard();
-}
-
-function syncNavigation(): void {
-  for (const btn of tabs) {
-    const active = btn.dataset.tab === activeTab;
-    btn.setAttribute("aria-selected", String(active));
-    btn.tabIndex = active ? 0 : -1;
-    btn.classList.toggle("active", active);
-    document.getElementById(btn.getAttribute("aria-controls")!)!.hidden = !active;
-  }
-}
-
-const settingButtons = Array.from(document.querySelectorAll<HTMLButtonElement>("[data-settings]"));
-
-function selectSettingsGroup(group: SettingsGroup): void {
-  for (const btn of settingButtons) btn.setAttribute("aria-pressed", String(btn.dataset.settings === group));
-  registryPanel.selectGroup(group);
-  if (activeTab === "settings") void refreshDashboard();
-}
-
-for (const btn of settingButtons) {
-  btn.onclick = () => selectSettingsGroup(btn.dataset.settings as SettingsGroup);
-}
-
-function isWide(): boolean {
-  return getComputedStyle(boardMount).getPropertyValue("--split").trim() === "1";
-}
-
-function renderNotices(snapshot: DashboardSnapshot): void {
-  const enabled = snapshot.profiles.filter(p => p.enabled);
-  const issue = !enabled.length ? "尚未启用执行者" :
-    enabled.some(p => p.engine === "codex_cli") && !snapshot.codexProbe.ready ? "本机 Codex 未就绪" : "";
-  const openSettings = () => {
-    selectSettingsGroup(enabled.length ? "environment" : "profiles");
-    navigate("settings", selectedTicketId);
-  };
-  const { normalActive, normalLimit, followupActive, followupLimit } = snapshot.slotUsage;
-  const running = normalActive + followupActive;
-  const queuedTicket = snapshot.tickets.find(t => t.status === "queued");
-  const queue = snapshot.queuedFollowups;
-  const queued = snapshot.tickets.filter(t => t.status === "queued").length + queue.reduce((n, f) => n + f.count, 0);
-  const parts = [
-    running && `执行中 ${running}/${normalLimit + (followupActive ? followupLimit : 0)}`,
-    queued && `排队 ${queued}`, issue && "运行问题",
-  ].filter(Boolean);
-  activity.hidden = !parts.length;
-  activity.textContent = parts.join(" · ");
-  activity.onclick = () => {
-    if (issue) return openSettings();
-    const id = queuedTicket?.id ?? queue[0]?.ticketId ?? snapshot.tickets.find(t => t.status === "running")?.id;
-    if (id) openTicket(id);
-  };
-  const health = snapshot.relayHealth;
-  const banner = document.getElementById("relay-notice")!;
-  banner.hidden = health.status !== "degraded";
-  if (health.status === "degraded") {
-    const strip = el("div", "work-strip");
-    const retry = button("重试", "btn btn-quiet");
-    retry.onclick = async () => {
-      try {
-        const result = await callServerToolStrict("app_retry_notifications", {});
-        showToast("已受理 " + result.structuredContent?.accepted + " 项" + (health.offline ? "，等待 Sidecar 恢复" : ""));
-        await refreshDashboard();
-      } catch (error) { showToast((error as Error).message, true); }
-    };
-    strip.append(el("strong", undefined, "完工回推异常"), el("span", undefined,
-      [health.offline && "等待 Sidecar 恢复", health.lastError, `连续失败 ${health.failures} · 待发 ${health.pending}`,
-      "最后心跳 " + (health.lastHeartbeat ?? "未连接"), health.nextRetry && "下次重试 " + health.nextRetry].filter(Boolean).join(" · ")), retry);
-    if (!banner.firstElementChild?.isEqualNode(strip)) banner.replaceChildren(strip);
-  }
-  if (activeTab !== "execution") return;
-  const next = el("div", "notice-stack");
-  if (issue) {
-    const strip = el("div", "work-strip");
-    const fix = button("打开设置", "btn btn-quiet");
-    fix.dataset.notice = "settings";
-    fix.onclick = openSettings;
-    strip.append(el("strong", undefined, "运行问题"), el("span", undefined, issue), fix);
-    next.append(strip);
-  }
-  const attention = snapshot.tickets.filter(t => ticketStage(t) === "attention");
-  if (attention.length) {
-    const strip = el("div", "work-strip");
-    strip.append(el("strong", undefined, "需要你处理"));
-    for (const ticket of attention) {
-      const stale = snapshot.selectedTicketDetail?.ticket.id === ticket.id && snapshot.selectedTicketDetail.reviewStale;
-      const link = button(`${ticket.id} · ${ticketStatusLabel(ticket, stale)}`, "btn btn-quiet");
-      link.title = ticket.title;
-      link.dataset.notice = ticket.id;
-      link.onclick = () => openTicket(ticket.id);
-      strip.append(link);
-    }
-    next.append(strip);
-  }
-  notices.hidden = !next.childElementCount;
-  if (notices.firstElementChild?.isEqualNode(next)) return;
-  const key = (document.activeElement as HTMLElement)?.dataset.notice;
-  notices.replaceChildren(next);
-  if (key) notices.querySelector<HTMLElement>(`[data-notice="${CSS.escape(key)}"]`)?.focus({ preventScroll: true });
-}
-
-function renderAll(background = false): void {
-  if (currentSnapshot) renderNotices(currentSnapshot);
-  if (activeTab === "execution") {
-    if (isWide() && !selectedTicketId && currentSnapshot?.tickets.length) {
-      const tickets = currentSnapshot.tickets;
-      selectedTicketId = (tickets.find(t => ticketStage(t) === "attention") ?? tickets[0]!).id;
-      void refreshDashboard();
-    }
-    composer.render(currentSnapshot, canSendMessage() || Boolean(app.getHostCapabilities()?.updateModelContext?.text), background);
-    const origin = detailHistory.at(-1);
-    const backLabel = origin ? `返回 ${origin}` : "返回工单列表";
-    board.render(currentSnapshot, selectedTicketId, canSendMessage(), background, backLabel);
-  } else {
-    registryPanel.render(currentSnapshot, background);
-  }
-}
-
-function scheduleNextPoll(): void {
-  if (pollTimer !== null) {
-    window.clearTimeout(pollTimer);
-    pollTimer = null;
-  }
-  const hasLocalWork = Boolean(attachedDispatchId);
-  if (document.hidden && !hasLocalWork) return;
-  const hasRunning = Boolean(
-    currentSnapshot?.tickets.some((t) => t.status === "running")
-  );
-  const delayMs = !document.hidden && hasRunning ? 2500 : hasLocalWork ? 8000 : 30000;
-  pollTimer = window.setTimeout(() => {
-    pollTimer = null;
-    void refreshDashboard(true);
-  }, delayMs);
-}
-
-async function refreshDashboard(background = false): Promise<void> {
-  if (pollInFlight) {
-    pendingRefresh = true;
-    if (!background) pendingRefreshBackground = false;
-    return;
-  }
-  pollInFlight = true;
-  const requestedTicketId = activeTab === "execution" ? selectedTicketId : null;
-  const requestedPage = board.historyRequest;
-  const dispatchIds = attachedDispatchId ? [attachedDispatchId] : [];
+async function requestMain(text: string) {
   try {
-    if (document.hidden) {
-      if (attachedDispatchId) {
-        const res = await callServerToolStrict("app_get_dispatch_status", { dispatchIds });
-        await composer.clearAcceptedAttachment(attachedDispatchId, (res.structuredContent as { updates: { dispatchId: string }[] }).updates);
-      }
-      return;
-    }
-    const includeChanges = Boolean(requestedTicketId &&
-      (!background || Date.now() - lastSampledAt >= 30000));
-    const res = await callServerToolStrict("app_get_dashboard", {
-      ...requestedPage,
-      profileSettings: activeTab === "settings" && document.querySelector('[data-settings="profiles"]')?.getAttribute("aria-pressed") === "true",
-      settings: activeTab === "settings" && document.querySelector('[data-settings="workspace"]')?.getAttribute("aria-pressed") === "true",
-      includeDefaultDetail: false,
-      includeChanges,
-      ...(requestedTicketId ? { selectedTicketId: requestedTicketId } : {}),
-      ...(dispatchIds.length ? { dispatchIds } : {}),
-    });
-    if (res.structuredContent) {
-      const next = res.structuredContent as unknown as DashboardSnapshot;
-      if (next.dispatchUpdates) await composer.clearAcceptedAttachment(attachedDispatchId, next.dispatchUpdates);
-      const ticketChanged = requestedTicketId !== (activeTab === "execution" ? selectedTicketId : null);
-      if (ticketChanged || requestedPage !== board.historyRequest) {
-        pendingRefresh = true;
-        if (ticketChanged) pendingRefreshBackground = false;
-      } else {
-        const detail = next.selectedTicketDetail;
-        const previous = currentSnapshot?.selectedTicketDetail;
-        if (includeChanges && detail) lastSampledAt = Date.now();
-        if (detail?.workspaceState === "unsampled" && !includeChanges) {
-          if (!previous || previous.ticket.id !== detail.ticket.id || previous.ticket.status !== detail.ticket.status ||
-              previous.ticket.worktreePath !== detail.ticket.worktreePath || previous.runs[0]?.runId !== detail.runs[0]?.runId ||
-              previous.ticket.approvedSnapshotHash !== detail.ticket.approvedSnapshotHash ||
-              previous.ticket.deliveredCommitSha !== detail.ticket.deliveredCommitSha || previous.workspaceState === "missing") {
-            pendingRefresh = true;
-            pendingRefreshBackground = false;
-          } else {
-            detail.changes = previous.changes;
-            detail.changesError = previous.changesError;
-            detail.workspaceState = previous.workspaceState;
-            detail.reviewStale = previous.reviewStale;
-            detail.reportBlockedReason = previous.reportBlockedReason;
-          }
-        }
-        if (next.relayMigrationNotice) showToast("旧侧栏通知已停用，可在设置中开启完工回推。");
-        currentSnapshot = next;
-        if (!document.hidden) renderAll(background);
-      }
-    }
-  } catch (error) {
-    if (!background || !currentSnapshot) showToast(`刷新失败，将自动重试。 ${(error as Error).message}`, true);
-  } finally {
-    pollInFlight = false;
-    if (pendingRefresh) {
-      const nextBg = pendingRefreshBackground;
-      pendingRefresh = false;
-      pendingRefreshBackground = true;
-      void refreshDashboard(nextBg);
-    } else {
-      scheduleNextPoll();
-    }
-  }
+    const res = await app.sendMessage({ role: "user", content: [{ type: "text", text }] });
+    if (res?.isError) throw new Error("请回原对话输入“" + text + "”。");
+    return true;
+  } catch (error) { message((error as Error).message, true); return false; }
 }
 
-for (const [index, btn] of tabs.entries()) {
-  btn.addEventListener("click", () => {
-    navigate(btn.dataset.tab as Tab, selectedTicketId);
-  });
-  btn.addEventListener("keydown", (event) => {
-    const positions: Record<string, number> = {
-      ArrowRight: (index + 1) % tabs.length, ArrowLeft: (index + tabs.length - 1) % tabs.length,
-      Home: 0, End: tabs.length - 1,
-    };
-    const position = positions[event.key];
-    if (position === undefined) return;
-    event.preventDefault();
-    tabs[position]!.focus();
-    tabs[position]!.click();
-  });
+async function operate(tool: string, args: Record<string, unknown>) {
+  try {
+    const res = await call(tool, {scopeToken, ...args});
+    message(res.content?.find(c => c.type === "text")?.text ?? "已完成");
+    await refresh();
+  } catch (error) { message((error as Error).message, true); }
 }
 
-// Register handlers BEFORE connect() so no initial notification is missed.
-app.ontoolresult = (result) => {
-  if (result.structuredContent) {
-    currentSnapshot = result.structuredContent as unknown as DashboardSnapshot;
-    const id = result.structuredContent.initialTicketId;
-    if (!userNavigated && typeof id === "string") {
-      activeTab = "execution";
-      selectedTicketId = id;
-      syncNavigation();
-    }
-    renderAll();
-  }
-};
+function stop(ticket: TicketRecord) {
+  const modal = el("dialog", "cleanup-dialog");
+  modal.setAttribute("aria-label", "停止当前轮次");
+  modal.append(el("h2",undefined,"停止当前轮次？"),el("p",undefined,ticket.id + " · " + ticket.title));
+  const cancel = button("返回", "btn btn-quiet"), yes = button("停止", "btn btn-warn");
+  cancel.autofocus = true;
+  cancel.onclick = () => modal.close();
+  yes.onclick = () => {
+    modal.close();
+    void operate("app_ticket_action", {ticketId:ticket.id,action:"stop",expectedRunId:ticket.activeRunId,expectedStatus:ticket.status});
+  };
+  modal.append(cancel,yes); document.body.append(modal); modal.onclose=()=>modal.remove(); modal.showModal();
+}
 
-app.onhostcontextchanged = (ctx) => {
-  if (ctx.theme) applyDocumentTheme(ctx.theme);
-  if (ctx.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
-};
-
-await app.connect();
-document.addEventListener("visibilitychange", () => {
-  if (document.hidden) scheduleNextPoll();
-  else void refreshDashboard();
+const board = new TicketBoardController(flowView, {
+  events: async query => {
+    const response = await call("app_get_panel_events",{scopeToken,...query});
+    return response.structuredContent as unknown as EventPage;
+  },
+  selectTicket: () => { void refresh(); }, error: text => message(text, true), stop,
+  cleanup: id => void operate("app_retry_cleanup", { ticketId: id }),
+  cleanupIntegration: flowId => void operate("app_retry_integration_cleanup",{flowId}),
+  command: async (flowId,itemId,checkId) => {
+    const result = await call("app_get_check_evidence",{scopeToken,flowId,itemId,checkId});
+    return result.structuredContent as {command:string;exitCode:number;output:string|null};
+  },
+  openArtifact: async uri => {
+    try {
+      const result = await app.request({
+        method: "com.google.antigravity/toggle-aux-pane", params: { tabType: "fileView", uri },
+      } as unknown as Parameters<typeof app.request>[0], z.object({ isError: z.boolean().optional() }).passthrough());
+      if (result.isError) throw new Error("请在原对话的 Artifacts 中打开报告。");
+    } catch { message("请在原对话的 Artifacts 中打开报告。", true); }
+  },
+  diff: async (ticketId, filePath, offsetLines, offsetChars) => {
+    const res = await call("app_get_file_diff", {scopeToken,ticketId,filePath,offsetLines,offsetChars,limitLines:160});
+    return res.structuredContent as unknown as FileDiffPage;
+  },
 });
-const ctx = app.getHostContext();
-if (ctx?.theme) applyDocumentTheme(ctx.theme);
-if (ctx?.styles?.variables) applyHostStyleVariables(ctx.styles.variables);
 
-let wideLayout = isWide();
-new ResizeObserver(() => {
-  const wide = isWide();
-  if (wide === wideLayout) return;
-  wideLayout = wide;
-  renderAll();
-}).observe(document.getElementById("app")!);
+async function save(tool: string, fields: object, clear?: string) {
+  try {
+    await call(tool, {scopeToken,...fields});
+    if (clear) registry.clearDraft(clear);
+    if (tool === "app_create_profile") registry.closeCreateForm();
+    message("设置已更新");
+    await refresh();
+    return true;
+  } catch (e) { message((e as Error).message,true); return false; }
+}
 
-renderAll();
-void refreshDashboard();
+const registry = new RegistryPanelController(document.getElementById("registry-mount")!, {
+  onReadProfile: () => {void refresh();},
+  onProbeCodex: () => save("app_probe_codex",{}),
+  onProbeDsh: () => save("app_probe_dsh",{}),
+  onSaveRoutes: routes => save("app_update_routing_defaults",{scopeToken,...routes},"routes"),
+  onSelectCodexCandidate: candidatePath => save("app_select_codex_candidate",{candidatePath}),
+  onCreateProfile: profile => save("app_create_profile",profile),
+  onDeleteProfile: id => save("app_delete_profile",{id},id),
+  onSaveProfile: profile => save("app_save_profile",profile, profile.id),
+  onSaveSettings: config => save("app_update_settings",config,"global"),
+});
+
+function maintenance(data: DashboardSnapshot) {
+  const panel = el("section","panel");
+  panel.append(el("h2","section-title","环境与资源"));
+  const relay = data.relayHealth;
+  const relayLine = el("p",undefined,"通知中继 · " + ({healthy:"正常",degraded:"待恢复",disabled:"已关闭"}[relay.status] ?? relay.status));
+  if (relay.lastHeartbeat) relayLine.append(document.createTextNode(" · "),timeElement(relay.lastHeartbeat));
+  panel.append(relayLine);
+  if (relay.lastError) panel.append(el("p","muted",relay.lastError));
+  if (relay.status === "degraded" && relay.pending > 0) {
+    const retry = button("重试通知 · "+relay.pending,"btn btn-quiet");
+    retry.onclick = () => void operate("app_retry_notifications",{}); panel.append(retry);
+  }
+  const failures = data.tickets.filter(t=>t.cleanupError);
+  for (const t of failures) {
+    const row=el("div","maintenance-row"); const retry=button("安全重试回收","btn btn-quiet");
+    retry.onclick=()=>void operate("app_retry_cleanup",{ticketId:t.id});
+    row.append(el("strong",undefined,t.id+" · "+t.title),el("p","muted",t.cleanupError!),retry);panel.append(row);
+  }
+  if(!failures.length)panel.append(el("p","muted","没有待重试的资源回收。"));
+  for(const cap of data.capabilities) {
+    const row=el("div","maintenance-row");
+    row.append(el("strong",undefined,cap.capability + " · " + (cap.available ? "可用" : "受阻")), el("p","muted",cap.profileId + " · " + cap.sandbox), el("p","muted",cap.detail),timeElement(cap.checkedAt));
+    panel.append(row);
+  }
+  if(!data.capabilities.length)panel.append(el("p","muted","尚无当前范围内的执行环境探测记录。"));
+  operations.replaceChildren(panel);
+}
+
+function modeCard(flows: DashboardSnapshot["workflows"]) {
+  const flow=flows.find(f=>f.status!=="completed") ?? flows[0];
+  const card=el("article","mode-card");
+  card.append(el("span","scope-label","SuperAgent"),el("h2","flow-title",flow?.mode==="enhanced" ? "增强流程" : "初始模式"));
+  if(flow?.goal) card.append(el("p",undefined,flow.goal));
+  if(flow?.question)card.append(el("p","status-line",flow.question));
+  if(flow?.status==="awaiting_acceptance")card.append(el("p","status-line","隔离成果已就绪，请在原对话完成终验。"));
+  if(flow?.mode!=="enhanced"){
+    if(app.getHostCapabilities()?.message) {
+      const start=button(requestedEnhanced ? "已送达原对话" : "进入增强流程","btn");
+      start.disabled = requestedEnhanced;
+      start.onclick=async ()=>{
+        if (requestedEnhanced) return;
+        requestedEnhanced = start.disabled = true;
+        const requestEpoch = epoch;
+        const sent = await requestMain("为当前 SuperAgent 会话进入增强流程。");
+        if (epoch === requestEpoch) {
+          requestedEnhanced = sent;
+          modeCard(flows);
+        }
+      };
+      card.append(start);
+    } else card.append(el("p","muted","在原对话输入“进入增强流程”即可启动。"));
+  }
+  if(!flowView.firstElementChild?.isEqualNode(card))flowView.replaceChildren(card);
+}
+
+function navigate(next: typeof view) {
+  view=next;
+  flowView.hidden=next!=="workflow";settingsView.hidden=next!=="settings";
+  document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach(b=>{
+    const active=b.dataset.tab===next;b.classList.toggle("active",active);
+    if(active)b.setAttribute("aria-current","page");else b.removeAttribute("aria-current");
+  });
+  void refresh();
+}
+
+type CollectionDelta<T> = {updated:T[];removed:string[]};
+type SnapshotDelta = {
+  fields: Partial<DashboardSnapshot>;
+  flows: CollectionDelta<DashboardSnapshot["workflows"][number]>;
+  tickets: CollectionDelta<DashboardSnapshot["tickets"][number]>;
+};
+function mergeRows<T extends {id:string}>(prior:T[], delta: CollectionDelta<T>) {
+  const updated = new Map(delta.updated.map(row=>[row.id,row]));
+  const removed = new Set(delta.removed);
+  const kept = prior.filter(row=>!removed.has(row.id)).map(row=>{
+    const next=updated.get(row.id) ?? row;updated.delete(row.id);return next;
+  });
+  return [...updated.values(),...kept];
+}
+
+async function refresh(background=false) {
+  if (!scopeToken || document.hidden) return;
+  if(refreshRunning){refreshPending=true;if(!background)foregroundPending=true;return;}
+  refreshRunning=true;
+  const currentEpoch=epoch;
+  const requestedId = board.selectedTicketId;
+  const sample = board.needsChanges && (!background || Date.now() - evidenceSampleAt >= 30_000);
+  try {
+    const res=await call("app_get_dashboard",{scopeToken,revision,
+      ...(view==="workflow" && requestedId && surface!=="inline" ? {selectedTicketId:requestedId,includeChanges:sample}:{}),
+      selectedProfileId:view==="settings" && settings==="profiles" ? registry.editingProfileId : undefined,
+    });
+    if(currentEpoch!==epoch || requestedId!==board.selectedTicketId) return;
+    const payload = res.structuredContent!;
+    const delta = payload.delta as SnapshotDelta | undefined;
+    if (delta && !snapshot) {revision=undefined;refreshPending=foregroundPending=true;return;}
+    const data=delta && snapshot ? {...snapshot,...delta.fields,
+      workflows:mergeRows(snapshot.workflows,delta.flows),
+      tickets:mergeRows(snapshot.tickets,delta.tickets).sort((a,b)=>b.updatedAt.localeCompare(a.updatedAt)),
+    } : payload as unknown as DashboardSnapshot;
+    revision=typeof payload.revision==="string" ? payload.revision : undefined;
+    if(surface==="inline"){modeCard(data.workflows);return;}
+    const detail = data.selectedTicketDetail;
+    const previous = snapshot?.selectedTicketDetail;
+    if (detail && board.needsChanges) {
+      if (sample) evidenceSampleAt = Date.now();
+      else if (previous?.ticket.id === detail.ticket.id && previous.ticket.updatedAt === detail.ticket.updatedAt) {
+        detail.changes = previous.changes;
+        detail.changesError = previous.changesError;
+      } else {
+        refreshPending = foregroundPending = true;
+      }
+    }
+    snapshot=data;
+    const currentFlow=data.workflows.find(f=>f.status!=="completed") ?? data.workflows[0];
+    scopeLabel.textContent=surface==="global" ? "全部仓库" : "本次会话 · "+(currentFlow?.mode==="enhanced" ? "增强流程" : "初始模式");
+    if(view==="workflow") board.render(data,background);
+    else {
+      registry.render(data,background);
+      if(settings==="environment" && !(background && operations.contains(document.activeElement)))maintenance(data);
+    }
+  } catch(error) {
+    if(!background || !snapshot) message((error as Error).message,true);
+  } finally {
+    refreshRunning=false;
+    window.clearTimeout(timer);
+    if(refreshPending){const bg=!foregroundPending;refreshPending=foregroundPending=false;void refresh(bg);}
+    else if(!document.hidden)timer=window.setTimeout(()=>void refresh(true),
+      surface==="inline" || snapshot?.tickets.some(t=>t.status==="running") ? 5000 : 20000);
+  }
+}
+
+document.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach(b=>b.onclick=()=>navigate(b.dataset.tab as typeof view));
+document.querySelectorAll<HTMLButtonElement>("[data-settings]").forEach(b=>b.onclick=()=>{
+  settings=b.dataset.settings as SettingsGroup;
+  document.querySelectorAll<HTMLElement>("[data-settings]").forEach(n=>n.setAttribute("aria-pressed",String(n===b)));
+  operations.hidden=settings!=="environment";registry.selectGroup(settings);void refresh();
+});
+app.ontoolresult=result=>{
+  const data=result.structuredContent;
+  if(!data?.surface)return;
+  epoch++;
+  surface=data.surface as PanelSurface; document.documentElement.dataset.surface=surface;
+  const nextToken = String(data.scopeToken ?? "");
+  if (nextToken !== scopeToken || !nextToken) {
+    board.reset();
+    registry.reset();
+    operations.replaceChildren();
+    flowView.replaceChildren(el("p","empty","正在读取本次会话…"));
+    requestedEnhanced=false;
+    evidenceSampleAt=0;
+    revision=undefined;
+  }
+  scopeToken=nextToken; snapshot=null; revision=undefined;
+  topbar.hidden=surface==="inline" || !scopeToken;
+  if(!scopeToken) {
+    flowView.hidden=false;settingsView.hidden=true;
+    flowView.replaceChildren(el("p","empty","在原对话打开 SuperAgent，可查看此会话的进度。"));
+    if(app.getHostCapabilities()?.message) {
+      const bind=button("在原对话打开","btn btn-quiet");bind.onclick=()=>void requestMain("请打开本次会话的 SuperAgent 侧栏。");flowView.append(bind);
+    }
+    return;
+  }
+  if(surface==="inline")modeCard((data.workflows??[]) as DashboardSnapshot["workflows"]);
+  if(typeof data.initialTicketId==="string")board.selectTicket(data.initialTicketId);
+  navigate("workflow");
+};
+app.onhostcontextchanged=ctx=>{
+  if(ctx.theme)applyDocumentTheme(ctx.theme);
+  if(ctx.styles?.variables)applyHostStyleVariables(ctx.styles.variables);
+};
+await app.connect();
+const host=app.getHostContext();
+if(host?.theme)applyDocumentTheme(host.theme);
+if(host?.styles?.variables)applyHostStyleVariables(host.styles.variables);
+document.addEventListener("visibilitychange",()=>{if(document.hidden)window.clearTimeout(timer);else void refresh();});

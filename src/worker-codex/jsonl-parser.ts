@@ -10,6 +10,8 @@ export interface ParsedJsonlCallbacks {
   onLog?: (level: "info" | "warn" | "error", kind: string, message: string) => void;
   onDelegation?: (event: DelegationEvent) => void;
   onTurnFailed?: (message: string) => void;
+  onCommandFailure?: (diagnostic: string) => void;
+  onCommandCompleted?: (command: string, exitCode: number | null, output: string) => void;
 }
 
 const VALID_OUTCOMES: readonly WorkerOutcome[] = [
@@ -183,6 +185,10 @@ export class CodexJsonlParser {
         return;
       }
       const itemType = String(item.type ?? "");
+      if (type === "item.completed" && ["web_search", "web_search_call"].includes(itemType)) {
+        this.callbacks.onLog?.("info", "web_search", String(item.query ?? JSON.stringify(item.action ?? {}) ).slice(0, 500));
+        return;
+      }
 
       const delegation = extractSubagentDelegation(item);
       if (delegation && type === "item.completed") {
@@ -203,26 +209,13 @@ export class CodexJsonlParser {
         return;
       }
 
-      if (type === "item.completed" && itemType === "reasoning") {
-        if (typeof item.text === "string" && item.text.trim()) {
-          this.callbacks.onLog?.(
-            "info",
-            "reasoning",
-            item.text.trim().slice(0, 300)
-          );
-        }
-        return;
-      }
-
       if (type === "item.completed" && itemType === "command_execution") {
         const cmd = String(item.command ?? "");
-        const exitCode =
-          item.exit_code !== undefined ? ` exit=${String(item.exit_code)}` : "";
-        this.callbacks.onLog?.(
-          "info",
-          "command_execution",
-          `${cmd.slice(0, 240)}${exitCode}`
-        );
+        if (typeof item.exit_code === "number" && item.exit_code !== 0) {
+          this.callbacks.onCommandFailure?.(cmd + "\n" + String(item.aggregated_output ?? item.output ?? "").slice(-24_000));
+        }
+        const exitCode = typeof item.exit_code === "number" && Number.isInteger(item.exit_code) ? item.exit_code : null;
+        this.callbacks.onCommandCompleted?.(cmd, exitCode, String(item.aggregated_output ?? item.output ?? ""));
         return;
       }
 

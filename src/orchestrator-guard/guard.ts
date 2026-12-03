@@ -1,16 +1,7 @@
-import { SuperAgentDatabase } from "../storage/db.js";
 import fs from "node:fs";
-import { createHash, randomUUID } from "node:crypto";
+import { createHash } from "node:crypto";
 import { captureHostOrigin } from "./provenance.js";
 import path from "node:path";
-
-export interface GuardConfigFile {
-  orchestratorReadOnly: boolean;
-}
-
-export interface OrchestratorSessionsFile {
-  sessions: Record<string, { activatedAt: string; reason: string; bypassReadOnly?: boolean; retired?: boolean }>;
-}
 
 export interface HookToolCall {
   id?: string;
@@ -23,6 +14,7 @@ export interface PreToolUsePayload {
   workspacePaths?: string[];
   artifactDirectoryPath?: string;
   lastUserInput?: string;
+  modelName?: string;
   hookEventName?: string;
   cwd?: string;
   toolCall?: HookToolCall;
@@ -42,198 +34,34 @@ const WRITE_FILE_TOOLS = new Set([
 ]);
 
 const ORIGIN_TOOLS = new Set([
-  "superagent_create_ticket",
-  "superagent_dispatch_codex",
+  "superagent_get_state",
+  "superagent_wait_ticket",
+  "superagent_list_ticket_changes",
+  "superagent_get_ticket_file_diff",
+  "superagent_read_report",
   "superagent_dispatch_gemini",
+  "superagent_sync_gemini",
+  "superagent_stop_ticket",
+  "open_superagent_console",
+  "superagent_mode_card",
+  "superagent_probe_capabilities",
+  ...["open", "state", "plan", "decide_plan", "dispatch", "verify", "review", "guidance", "release", "question", "answer", "accept", "read_evidence"].map(action => "superagent_workflow_" + action),
 ]);
 
-const ORCHESTRATOR_TRIGGER_TOOLS = new Set([
-  ...ORIGIN_TOOLS,
-  "superagent_approve_review",
-  "superagent_finalize_ticket",
-  "superagent_stop_ticket",
-  "superagent_archive_ticket",
-]);
+const ORCHESTRATOR_TRIGGER_TOOLS = ORIGIN_TOOLS;
 
 const SERVER_NAME = "superagent_superagent-hub";
 const DISPATCH_REQUEST_PREFIX = "[SuperAgent 调度请求]";
 
-export function getGuardConfigPath(dataDir: string): string {
-  return path.join(path.resolve(dataDir), "guard-config.json");
+function sessionMarker(dataDir: string, conversationId: string): string {
+  return path.join(dataDir, "workflows", "sessions", createHash("sha256").update(conversationId).digest("hex"));
 }
 
-export function getOrchestratorSessionsPath(dataDir: string): string {
-  return path.join(path.resolve(dataDir), "orchestrator-sessions.json");
-}
-
-export function getOrchestratorSessionsDir(dataDir: string): string {
-  return path.join(path.resolve(dataDir), "orchestrator-sessions");
-}
-
-function sessionFileName(conversationId: string): string {
-  const key = /^[a-z0-9_-]+$/.test(conversationId) ? conversationId : "~" + createHash("sha256").update(conversationId).digest("hex");
-  return `${key}.json`;
-}
-
-export function writeGuardConfig(dataDir: string, config: GuardConfigFile): void {
-  const filePath = getGuardConfigPath(dataDir);
-  fs.mkdirSync(path.dirname(filePath), { recursive: true });
-  const tmpPath = `${filePath}.${process.pid}.tmp`;
-  fs.writeFileSync(tmpPath, JSON.stringify(config, null, 2), "utf-8");
-  fs.renameSync(tmpPath, filePath);
-}
-
-export function readGuardConfig(dataDir: string): GuardConfigFile {
-  const filePath = getGuardConfigPath(dataDir);
-  try {
-    const parsed = JSON.parse(fs.readFileSync(filePath, "utf-8")) as Partial<GuardConfigFile>;
-    return {
-      orchestratorReadOnly:
-        typeof parsed.orchestratorReadOnly === "boolean"
-          ? parsed.orchestratorReadOnly
-          : true,
-    };
-  } catch {
-    return { orchestratorReadOnly: true };
-  }
-}
-
-type Session = OrchestratorSessionsFile["sessions"][string];
-
-function readLegacyJson(file: string) {
-  const raw = fs.readFileSync(file, "utf8");
-  try { return JSON.parse(raw); }
-  catch (error) {
-    if (error instanceof SyntaxError) return null;
-    throw error;
-  }
-}
-
-function recoveredSession(): Session {
-  return { activatedAt: new Date().toISOString(), reason: "损坏记录已隔离", bypassReadOnly: false };
-}
-
-function importLegacySessions(dataDir: string): void {
-  const directory = getOrchestratorSessionsDir(dataDir);
-  const marker = path.join(directory, ".exact-ids");
-  if (fs.existsSync(marker)) return;
-  // Serialize first access across the hook and MCP server. Leave the marker absent on failure.
-  const storage = new SuperAgentDatabase(dataDir);
-  try {
-    storage.withTransaction(() => {
-      if (fs.existsSync(marker)) return;
-      fs.mkdirSync(directory, { recursive: true });
-      const legacy = getOrchestratorSessionsPath(dataDir);
-      const records = new Map<string, Session>();
-      if (fs.existsSync(legacy)) {
-        const sessions = readLegacyJson(legacy)?.sessions as OrchestratorSessionsFile["sessions"] | undefined;
-        if (sessions && typeof sessions === "object" && !Array.isArray(sessions)) {
-          for (const [id, record] of Object.entries(sessions)) {
-            records.set(id, typeof record?.activatedAt === "string" ? record : recoveredSession());
-          }
-        } else {
-          fs.renameSync(legacy, legacy + "." + randomUUID() + ".corrupt");
-        }
-      }
-      for (const name of fs.readdirSync(directory)) {
-        if (!name.endsWith(".json") && !name.endsWith(".json.legacy")) continue;
-        const file = path.join(directory, name);
-        const record = readLegacyJson(file) as (Session & { id: string }) | null;
-        if (typeof record?.id !== "string" || !record.id || typeof record.activatedAt !== "string") {
-          const knownId = typeof record?.id === "string" && record.id;
-          if (knownId) records.set(knownId, recoveredSession());
-          // Keep unidentifiable exact-name markers for read-only recovery on first use.
-          if (knownId || !/^(?:[a-z0-9_-]+|~[a-f0-9]{64})\.json$/.test(name)) {
-            fs.renameSync(file, file + "." + randomUUID() + ".corrupt");
-          }
-          continue;
-        }
-        if (name === sessionFileName(record.id)) continue;
-        records.set(record.id, record);
-        if (!name.endsWith(".legacy")) fs.renameSync(file, file + ".legacy");
-      }
-      for (const [id, record] of records) {
-        if (!fs.existsSync(path.join(directory, sessionFileName(id)))) saveSession(dataDir, id, record);
-      }
-      fs.writeFileSync(marker, "1");
-    });
-  } finally {
-    storage.close();
-  }
-}
-
-export function readOrchestratorSessions(dataDir: string): OrchestratorSessionsFile {
-  importLegacySessions(dataDir);
-  const sessions = Object.create(null) as OrchestratorSessionsFile["sessions"];
-  const sessionsDir = getOrchestratorSessionsDir(dataDir);
-  try {
-    if (fs.existsSync(sessionsDir)) {
-      for (const entry of fs.readdirSync(sessionsDir)) {
-        if (!entry.endsWith(".json")) continue;
-        try {
-          const item = JSON.parse(
-            fs.readFileSync(path.join(sessionsDir, entry), "utf-8")
-          ) as { id?: string; retired?: boolean; activatedAt?: string; reason?: string; bypassReadOnly?: boolean };
-          if (item?.id && entry === sessionFileName(item.id) && item.activatedAt) {
-            if (item.retired) { delete sessions[item.id]; continue; }
-            sessions[item.id] = {
-              activatedAt: item.activatedAt,
-              reason: item.reason ?? "unknown",
-              bypassReadOnly: item.bypassReadOnly === true,
-            };
-          }
-        } catch {
-          // Ignore corrupted single session marker.
-        }
-      }
-    }
-  } catch {
-    // Ignore directory read error.
-  }
-  return { sessions };
-}
-
-function sessionRecord(dataDir: string, id: string): OrchestratorSessionsFile["sessions"][string] | undefined {
-  const dir = getOrchestratorSessionsDir(dataDir);
-  const file = path.join(dir, sessionFileName(id));
-  const raw = fs.existsSync(file) ? fs.readFileSync(file, "utf8") : null;
-  if (raw !== null) {
-    try {
-      const record = JSON.parse(raw);
-      if (record?.id === id && typeof record.activatedAt === "string") return record;
-    } catch (error) { if (!(error instanceof SyntaxError)) throw error; }
-  }
-  if (!fs.existsSync(path.join(dir, ".exact-ids"))) {
-    importLegacySessions(dataDir);
-    return sessionRecord(dataDir, id);
-  }
-  if (raw === null) return undefined;
-  fs.writeFileSync(file + "." + randomUUID() + ".corrupt", raw);
-  const recovered = recoveredSession();
-  saveSession(dataDir, id, recovered);
-  return recovered;
-}
-
-function saveSession(dataDir: string, id: string, record: OrchestratorSessionsFile["sessions"][string]): void {
-  const directory = getOrchestratorSessionsDir(dataDir);
-  fs.mkdirSync(directory, { recursive: true });
-  const file = path.join(directory, sessionFileName(id));
-  const temp = file + "." + randomUUID() + ".tmp";
-  fs.writeFileSync(temp, JSON.stringify({ ...record, id }), "utf8");
-  fs.renameSync(temp, file);
-}
-
-export function registerOrchestratorSession(dataDir: string, conversationId: string, reason: string): void {
-  const previous = sessionRecord(dataDir, conversationId);
-  if (!previous || previous.retired) {
-    saveSession(dataDir, conversationId, { activatedAt: new Date().toISOString(), reason, bypassReadOnly: false });
-  }
-}
-
-export function setSessionReadOnlyBypass(dataDir: string, conversationId: string, bypass: boolean): void {
-  const session = sessionRecord(dataDir, conversationId);
-  if (!session) throw new Error("未登记的调度会话");
-  saveSession(dataDir, conversationId, { ...session, bypassReadOnly: bypass });
+function registerSession(dataDir: string, conversationId: string) {
+  const marker = sessionMarker(dataDir, conversationId);
+  fs.mkdirSync(path.dirname(marker), { recursive: true });
+  try { fs.writeFileSync(marker, new Date().toISOString(), { flag: "wx" }); }
+  catch (error) { if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error; }
 }
 
 function normalizeToolName(raw: string | undefined): string {
@@ -312,25 +140,27 @@ export function evaluateOrchestratorGuard(
 
   // Record this specific conversation as an Orchestrator session when SuperAgent dispatch occurs.
   // Spawned subagents have distinct conversationIds, so they are never accidentally locked.
-  const triggeredByPrompt = lastInput.startsWith(DISPATCH_REQUEST_PREFIX) || lastInput.includes("/superagent-orchestrator");
+  const triggeredByPrompt = lastInput.startsWith(DISPATCH_REQUEST_PREFIX) || /^\/superagent(?:\s|$)/i.test(lastInput);
   const { tool, inner } = resolveHookCall(payload.toolCall);
   const triggeredByTool = ORCHESTRATOR_TRIGGER_TOOLS.has(tool);
   try {
-    if (conversationId && (triggeredByPrompt || triggeredByTool)) {
-      registerOrchestratorSession(dataDir, conversationId, triggeredByPrompt ? "dispatch_prompt" : tool);
+    const displayOnly = ["open_superagent_console", "superagent_mode_card", "superagent_workflow_state", "superagent_wait_ticket", "superagent_workflow_read_evidence"].includes(tool);
+    if (conversationId && (triggeredByPrompt || (triggeredByTool && !displayOnly))) {
+      registerSession(dataDir, conversationId);
     }
     if (ORIGIN_TOOLS.has(tool)) {
       const args = typeof inner === "string" ? JSON.parse(inner) : inner ?? {};
-      captureHostOrigin(dataDir, tool, args as Record<string, unknown>, conversationId, payload.artifactDirectoryPath);
+      captureHostOrigin(dataDir, tool, args as Record<string, unknown>, conversationId, payload.artifactDirectoryPath,
+        { modelName: payload.modelName, workspacePaths: payload.workspacePaths,
+          lastUserInput: tool.startsWith("superagent_workflow_") ? lastInput : undefined });
     }
   } catch (error) {
     return { decision: "deny", reason: `无法记录可信宿主来源或会话：${(error as Error).message}` };
   }
 
-  const config = readGuardConfig(dataDir);
-  if (!config.orchestratorReadOnly || triggeredByTool) return { decision: "allow" };
-  const session = conversationId ? sessionRecord(dataDir, conversationId) : undefined;
-  if ((!session && !triggeredByPrompt) || session?.bypassReadOnly === true) return { decision: "allow" };
+  if (triggeredByTool) return { decision: "allow" };
+  const registered = conversationId && fs.existsSync(sessionMarker(dataDir, conversationId));
+  if (!registered && !triggeredByPrompt) return { decision: "allow" };
 
   if (WRITE_FILE_TOOLS.has(toolName)) {
     const targetPath = extractTargetFilePath(payload.toolCall?.args);
@@ -343,28 +173,21 @@ export function evaluateOrchestratorGuard(
     }
     return {
       decision: "deny",
-      reason: `SuperAgent 主调度处于只读模式，禁止直接修改文件${targetPath ? `（${targetPath}）` : ""}。请派发给 Worker 在隔离工作区执行；如需临时直接编辑，请在 SuperAgent 控制台临时放行本会话。`,
+      reason: `主对话负责规划和审核，请将${targetPath || "文件"}的修改派给隔离执行者。`,
     };
   }
 
-  if (toolName === "run_command") {
+  if (toolName === "run_command" || toolName === "send_command_input") {
     return {
       decision: "deny",
       reason:
-        "SuperAgent 主调度处于只读模式，禁止直接运行终端命令。请将编码、构建与验证派发给 Worker 执行；如需临时允许，请在 SuperAgent 控制台临时放行本会话。",
+        "请由主对话将编码、构建和验证派给隔离执行者。",
     };
   }
 
-  return { decision: "allow" };
-}
-
-export function retireOldSessions(dataDir: string, active: Set<string>, now = Date.now()): number {
-  let count = 0;
-  for (const [id, record] of Object.entries(readOrchestratorSessions(dataDir).sessions)) {
-    if (active.has(id) || now - Date.parse(record.activatedAt) < 30 * 86400_000) continue;
-    // A compact marker keeps even a still-open, idle conversation read-only.
-    saveSession(dataDir, id, { activatedAt: record.activatedAt, retired: true, reason: "已清理" });
-    count++;
+  if (toolName === "schedule") {
+    return { decision: "deny", reason: "工单进度由 sidecar 或本轮只读监听者回报。请按派单回执的 waitStrategy 等待。" };
   }
-  return count;
+
+  return { decision: "allow" };
 }

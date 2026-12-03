@@ -3,17 +3,19 @@ import type { CompletionNotification, CompletionStatus, TicketRecord, TicketRunR
 import type { SuperAgentDatabase } from "../storage/db.js";
 
 const nextStep: Record<CompletionStatus, string> = {
-  review_required: "请检查变更快照并审核 Diff。",
-  needs_input: "请读取本轮 pendingQuestion 并转达用户。",
+  review_required: "按阶段派发独立审查，依据证据放行或返工。",
+  needs_input: "主对话先核对需求和授权，仅将确需用户决定的取舍登记为待决问题。",
+  blocked: "核对本轮能力证据和责任方。由交付服务合并，环境故障派给具备能力的执行者。",
+  out_of_scope: "按原授权重新分派，涉及范围变更时在原对话核对。",
   ready: "请核对本轮结果并按交付类型收尾。",
-  failed: "请读取本轮 lastError 并汇报失败原因。",
+  failed: "从失败阶段和证据恢复，记录下一处理方。",
   stopped: "请核对本轮停止原因。",
 };
 
 // Called inside the transaction that ends this run. A later run can already be
 // active by the time a consumer reads the row.
 export function enqueueCompletion(storage: SuperAgentDatabase, runId: string, status: CompletionStatus, now: string): void {
-  if (!storedConfig(storage).autoRelayOnComplete) return;
+  if (status === "stopped" || !storedConfig(storage).autoRelayOnComplete) return;
   storage.db.prepare(`
     INSERT OR IGNORE INTO completion_notifications
       (idempotency_key, ticket_id, run_id, dispatch_id, conversation_id, engine, status, message, next_due_at, created_at, updated_at)
@@ -55,31 +57,38 @@ export function recordRelayHeartbeat(storage: SuperAgentDatabase, launcherError:
   });
 }
 
-export function relayHealth(storage: SuperAgentDatabase, now = Date.now()) {
+export function relayHealth(storage: SuperAgentDatabase, now = Date.now(), conversationId?: string) {
   const row = storage.db.prepare("SELECT * FROM relay_runtime WHERE id=1").get()!;
-  const queue = storage.db.prepare(`SELECT COUNT(*) AS pending, MIN(next_due_at) AS due FROM completion_notifications
-    WHERE ${active} AND created_at > ? AND ${validRoute}`).get(new Date(now - 86_400_000).toISOString())!;
+  const scope = conversationId === undefined ? "" : " AND conversation_id=?";
+  const bindings = conversationId === undefined ? [] : [conversationId];
+  const since = new Date(now - 86_400_000).toISOString();
+  const queue = storage.db.prepare(`SELECT COUNT(*) AS pending, MIN(next_due_at) AS due, MAX(attempts) AS failures FROM completion_notifications
+    WHERE ${active} AND created_at > ? AND ${validRoute}${scope}`).get(since, ...bindings)!;
+  const lastFailure = storage.db.prepare(`SELECT last_error FROM completion_notifications
+    WHERE ${active} AND last_error IS NOT NULL AND created_at > ? AND ${validRoute}${scope}
+    ORDER BY updated_at DESC, id DESC LIMIT 1`).get(since, ...bindings);
   const lastHeartbeat = row.heartbeat as string | null;
   const offline = !lastHeartbeat || now - Date.parse(lastHeartbeat) >= 45_000;
-  const failures = Number(row.failures);
+  const failures = Number(queue.failures ?? 0);
   const status = !storedConfig(storage).autoRelayOnComplete ? "disabled" : offline || row.launcher_error || failures >= 3 ? "degraded" : "healthy";
   return {
-    status, offline, lastHeartbeat, failures, lastError: (row.launcher_error ?? row.last_error) as string | null,
+    status, offline, lastHeartbeat, failures, lastError: (row.launcher_error ?? lastFailure?.last_error ?? null) as string | null,
     pending: Number(queue.pending), nextRetry: queue.due as string | null
   };
 }
 
 export function selectWaitStrategy(storage: SuperAgentDatabase, ticket: TicketRecord): TicketRunRecord["waitStrategy"] {
   if (ticket.engine === "gemini_subagent") return "host";
-  return ticket.originConversation && relayHealth(storage).status === "healthy" ? "sidecar" : "waiter";
+  return ticket.originConversation && relayHealth(storage, Date.now(), ticket.originConversation).status === "healthy" ? "sidecar" : "waiter";
 }
 
-export function retryNotifications(storage: SuperAgentDatabase, now = Date.now()): number {
+export function retryNotifications(storage: SuperAgentDatabase, now = Date.now(), conversationId?: string): number {
   if (!storedConfig(storage).autoRelayOnComplete) return 0;
   const stamp = new Date(now).toISOString();
   return Number(storage.db.prepare(`UPDATE completion_notifications SET delivery_state='pending', next_due_at=?, lease_until=NULL
     WHERE (delivery_state='failed' OR (delivery_state='pending' AND next_due_at>?) OR (delivery_state='sending' AND lease_until<=?))
-    AND created_at>? AND ` + validRoute).run(stamp, stamp, stamp, new Date(now - 86_400_000).toISOString()).changes);
+    AND created_at>? AND ` + validRoute + (conversationId === undefined ? "" : " AND conversation_id=?"))
+    .run(stamp, stamp, stamp, new Date(now - 86_400_000).toISOString(), ...(conversationId === undefined ? [] : [conversationId])).changes);
 }
 
 export function claimDueNotifications(storage: SuperAgentDatabase, now = Date.now()): CompletionNotification[] {

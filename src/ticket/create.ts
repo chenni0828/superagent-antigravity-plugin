@@ -1,4 +1,5 @@
 import { setTimeout as delay } from "node:timers/promises";
+import { getWaitToken } from "../notification/waiter.js";
 import type { SuperAgentAppContext } from "../mcp-server/context.js";
 import { bindTicketOrigin, type HostOrigin } from "../orchestrator-guard/provenance.js";
 import { validateReasoningEffortForModel } from "../registry/defaults.js";
@@ -7,7 +8,7 @@ import { inspectWorkspaceGitState, resolveTicketBaseline, validateBaselineReques
 import { assertGitRepoWithBaseCommit, canonicalPath, planTicketWorktree, runGit, ticketBaselineRef } from "../workspace/worktree.js";
 import { SlotUnavailableError } from "./service.js";
 
-type Context = Pick<SuperAgentAppContext, "registry" | "tickets" | "storage" | "codexRunner">;
+type Context = Pick<SuperAgentAppContext, "registry" | "tickets" | "storage" | "codexRunner" | "dshRunner">;
 
 interface CreateRequest {
   title: string;
@@ -27,13 +28,24 @@ interface CreateRequest {
   codingGuidelines?: string;
   strictAntiDefensive?: boolean;
   initialPrompt?: string;
+  requireSearch?: boolean;
 }
 
-function validateEngineBaseline(engine: WorkerEngine, mode?: BaselineMode, baseRef?: string) {
-  if (engine === "gemini_subagent" && mode && mode !== "head") {
+function validateEngineBaseline(engine: WorkerEngine, mode?: BaselineMode, baseRef?: string, workflowRef = false) {
+  if (engine === "gemini_subagent" && mode && mode !== "head" && !(workflowRef && mode === "ref")) {
     throw new Error("Gemini 子代理只支持 head 基线。要使用 working_tree 或 ref，请选择 Codex 执行者。");
   }
   validateBaselineRequest(mode, baseRef);
+}
+
+function assertCurrentWorkflowAssignment(ctx: Context,args: CreateRequest,origin: HostOrigin | null) {
+  if (!args.dispatchId?.startsWith("wf-")) return;
+  const row=ctx.storage.db.prepare(`SELECT a.item,a.profile,w.conversation,w.question,w.state
+    FROM workflow_assignments a JOIN workflows w ON w.id=a.flow WHERE a.id=? AND a.retired=0 AND a.released=0`).get(args.dispatchId);
+  if (!origin || !row || row.item!==args.dispatchItem || row.profile!==args.profileId || row.conversation!==origin.conversationId ||
+      row.question || !["active","planning"].includes(String(row.state))) throw new Error("流程已暂停或该分配已失效，请回原对话核对当前计划");
+  if (args.deliverableKind==="changes" && !ctx.storage.db.prepare("SELECT 1 FROM workflow_main_slots WHERE assignment=?").get(args.dispatchId))
+    throw new Error("本仓库的实施名额已释放，请重新派发当前计划项。");
 }
 
 async function initialize(ctx: Context, args: CreateRequest, origin: HostOrigin | null) {
@@ -53,25 +65,26 @@ async function initialize(ctx: Context, args: CreateRequest, origin: HostOrigin 
   if (!profile.enabled) {
     throw new Error(`执行者 "${profileId}" 当前处于禁用状态，请先在控制台启用或改选其他已启用的执行者。`);
   }
-  if (args.initialPrompt && profile.engine !== "codex_cli") throw new Error("Gemini 请使用宿主显式派发流程");
-  validateEngineBaseline(profile.engine, args.baselineMode, args.baseRef);
+  if (args.initialPrompt && profile.engine === "gemini_subagent") throw new Error("Gemini 请使用宿主显式派发流程");
+  if (profile.engine === "dsh_cli" && args.deliverableKind !== "report") throw new Error("DSH 当前只接受只读报告工单。");
+  const nativeChanges = profile.engine === "gemini_subagent" && args.deliverableKind === "changes";
+  if (nativeChanges && (!profile.writable || args.baselineMode !== "ref" || !args.dispatchId?.startsWith("wf-"))) {
+    throw new Error("Gemini 实施需要已授权写入的配置和隔离流程基线。");
+  }
+  validateEngineBaseline(profile.engine, args.baselineMode, args.baseRef, Boolean(args.dispatchId?.startsWith("wf-")));
 
   if (profile.engine === "codex_cli") {
     await ctx.codexRunner.ensureModelCatalog();
   }
 
-  const model =
-    profile.engine === "codex_cli"
-      ? (args.model !== undefined ? args.model.trim() : profile.model)
-      : "";
+  const model = profile.engine === "gemini_subagent" ? profile.model || "inherit" :
+    (args.model !== undefined ? args.model.trim() : profile.model);
   const reasoningEffort =
     profile.engine === "codex_cli"
       ? (args.reasoningEffort === undefined ? profile.reasoningEffort : args.reasoningEffort)
       : null;
-  const allowSubagents =
-    profile.engine === "gemini_subagent"
-      ? false
-      : (args.allowSubagents ?? profile.allowSubagents);
+  if (args.allowSubagents) throw new Error("派发权限属于主对话，请将独立任务列为计划项。");
+  const allowSubagents = false;
 
   if (profile.engine === "codex_cli") {
     const check = validateReasoningEffortForModel(
@@ -114,7 +127,7 @@ async function initialize(ctx: Context, args: CreateRequest, origin: HostOrigin 
     runGit(state.repoRoot, ["show-ref", "--verify", "--quiet", ticketBaselineRef(id)], { allowFailure: true }).exitCode === 0) {
     id = ctx.tickets.reserveTicketId();
   }
-  const baseline = isGemini ? { baseCommitSha: state.headSha!, baselineMode: "head" as const, baselineRef: null } :
+  const baseline = isGemini && requestedBaselineMode === "head" ? { baseCommitSha: state.headSha!, baselineMode: "head" as const, baselineRef: null } :
     resolveTicketBaseline({ repoRoot: state.repoRoot, headCommitSha: state.headSha, currentBranch: state.currentBranch },
       id, requestedBaselineMode, args.baseRef);
   const workspace = isGemini ? { worktreePath: null, branchName: null } :
@@ -123,6 +136,7 @@ async function initialize(ctx: Context, args: CreateRequest, origin: HostOrigin 
   // Persist the immutable Git plan and the dispatch identity together before
   // publishing the baseline ref or creating a checkout. A retry can finish either.
   return ctx.storage.withTransaction(() => {
+    assertCurrentWorkflowAssignment(ctx,args,origin);
     const concurrent = findPrior();
     if (concurrent) return { ticket: concurrent, reused: true };
     const ticket = ctx.tickets.createTicket({
@@ -130,9 +144,9 @@ async function initialize(ctx: Context, args: CreateRequest, origin: HostOrigin 
       sourceTicketId: args.sourceTicketId, title: args.title, mandate: args.mandate,
       profileId: profile.id, engine: profile.engine, workspaceRoot: state.repoRoot,
       ...baseline, originHeadSha: state.headSha, dirtyFileCountAtCreation: state.dirtyFileCount, ...workspace,
-      model: isGemini ? "inherit" : model || null, reasoningEffort, allowSubagents,
-      requireReview: profile.requireReview, codingGuidelines: args.codingGuidelines, strictAntiDefensive: args.strictAntiDefensive,
-      ...(isGemini ? { geminiWorkspaceMode: profile.workspaceMode ?? "share" } : {}),
+      model: model || null, reasoningEffort, allowSubagents,
+      requireReview: args.deliverableKind === "changes", codingGuidelines: args.codingGuidelines ?? profile.codingGuidelines, strictAntiDefensive: args.strictAntiDefensive,
+      ...(isGemini ? { geminiWorkspaceMode: nativeChanges ? "branch" as const : profile.workspaceMode ?? "share" } : {}),
     }, origin, id);
     if (!isGemini) ctx.storage.db.prepare("INSERT INTO kv_settings VALUES(?,'true',CURRENT_TIMESTAMP)").run("creating:" + id);
     return { ticket, reused: false };
@@ -140,16 +154,16 @@ async function initialize(ctx: Context, args: CreateRequest, origin: HostOrigin 
 }
 
 export async function createWorkerTicket(ctx: Context, args: CreateRequest, origin: HostOrigin | null) {
+  assertCurrentWorkflowAssignment(ctx,args,origin);
   if (args.initialPrompt && !args.dispatchId) throw new Error("一步派发需要稳定的 dispatchId，拆单时各项使用独立 dispatchItem。");
   const reservation = await initialize(ctx, args, origin);
   const { reused } = reservation;
   let { ticket } = reservation;
   if (reused) {
     if (origin) bindTicketOrigin(ctx.storage.db, ticket.id, origin);
-    validateEngineBaseline(ticket.engine, args.baselineMode, args.baseRef);
-    if (ticket.engine === "codex_cli" && !ticket.worktreePath) throw new Error("工单工作区尚未初始化：" + ticket.id);
+    validateEngineBaseline(ticket.engine, args.baselineMode, args.baseRef, Boolean(ticket.dispatchId?.startsWith("wf-")));
   }
-  if (ticket.engine === "codex_cli") {
+  if (ticket.engine !== "gemini_subagent") {
     const deadline = Date.now() + 30_000;
     while (!ctx.tickets.finishTicketCreation(ticket.id)) {
       if (Date.now() >= deadline) throw new Error(`工单 ${ticket.id} 仍在检出工作副本，请以原请求重试。`);
@@ -169,22 +183,25 @@ export async function createWorkerTicket(ctx: Context, args: CreateRequest, orig
       reasoningEffortUsed: ticket.reasoningEffortUsed, allowSubagents: ticket.allowSubagents,
     }),
   };
+  assertCurrentWorkflowAssignment(ctx,args,origin);
   if (!args.initialPrompt) return receipt;
-  if (ticket.engine !== "codex_cli") throw new Error("Gemini 请使用宿主显式派发流程");
+  if (ticket.engine === "gemini_subagent") throw new Error("Gemini 请使用宿主显式派发流程");
   const dispatchId = args.dispatchId!;
   const existing = () => {
     const run = ctx.tickets.firstRunReceipt(ticket.id);
     if (!run) return null;
-    return { ...receipt, runId: run.runId, status: run.status, mode: "existing_run", waitStrategy: run.waitStrategy,
+    return { ...receipt, runId: run.runId, status: run.status, mode: "existing_run", waitStrategy: run.waitStrategy, waitToken: getWaitToken(ctx.storage, run.runId),
       ...(run.status === "failed" ? { failedStage: run.workerPid ? "run" : "start", error: run.error,
-        recovery: "在此工单用新的 dispatchId 调用 superagent_dispatch_codex 重试。" } : {}) };
+        recovery: "请由主对话核实失败原因，记录返工并重新派发此计划项。" } : {}) };
   };
   const prior = existing();
   if (prior) return prior;
   if (ticket.status === "stopped" || ticket.status === "archived") return receipt;
   try {
-    const run = await ctx.codexRunner.startInitial(ticket.id, dispatchId, args.initialPrompt);
-    return { ...receipt, mode: "started", runId: run.runId, status: run.status, waitStrategy: run.waitStrategy };
+    const run = ticket.engine === "dsh_cli"
+      ? await ctx.dshRunner.startInitial(ticket.id, dispatchId, args.initialPrompt, args.requireSearch)
+      : await ctx.codexRunner.startInitial(ticket.id, dispatchId, args.initialPrompt);
+    return { ...receipt, mode: "started", runId: run.runId, status: run.status, waitStrategy: run.waitStrategy, waitToken: getWaitToken(ctx.storage, run.runId) };
   } catch (error) {
     const recorded = existing();
     if (recorded && recorded.status !== "failed") return recorded;

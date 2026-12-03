@@ -1,3 +1,5 @@
+import { localTime } from "./local-time.js";
+import { harnessNames, modelLabel, modelPicker, readiness } from "./executors.js";
 import type { DashboardSnapshot } from "../mcp-server/context.js";
 import type {
   GeminiWorkspaceMode,
@@ -7,7 +9,7 @@ import type {
   WorkerProfile,
 } from "../shared/types.js";
 import { getFastServiceTier, getModelCapability } from "../registry/defaults.js";
-import { modelEffortOptions, setEffortOptions, ultraSubagentsDisabled, workerSubagentsLabel } from "./model-options.js";
+import { modelEffortOptions, setEffortOptions, ultraSubagentsDisabled } from "./model-options.js";
 import {
   button,
   callout,
@@ -19,7 +21,10 @@ import {
 } from "./dom.js";
 
 export interface RegistryPanelCallbacks {
+  onReadProfile: () => void;
   onProbeCodex: () => Promise<boolean>;
+  onProbeDsh: () => Promise<boolean>;
+  onSaveRoutes: (routes: DashboardSnapshot["routingDefaults"]) => Promise<boolean>;
   onSelectCodexCandidate: (candidatePath: string) => Promise<boolean>;
   onCreateProfile: (profile: {
     id: string;
@@ -31,6 +36,7 @@ export interface RegistryPanelCallbacks {
     requireReview?: boolean;
     codingGuidelines?: string;
     workspaceMode?: GeminiWorkspaceMode;
+    writable?: boolean;
     routingHint?: string;
   }) => Promise<boolean>;
   onDeleteProfile: (profileId: string) => Promise<boolean>;
@@ -40,14 +46,11 @@ export interface RegistryPanelCallbacks {
     enabled: boolean;
     model: string;
     reasoningEffort: ReasoningEffort | null;
-    allowSubagents: boolean;
-    requireReview: boolean;
     codingGuidelines: string;
     routingHint: string;
     workspaceMode?: GeminiWorkspaceMode;
+    writable?: boolean;
   }) => Promise<boolean>;
-  onCleanSessions: () => Promise<void>;
-  onSessionBypass: (conversationId: string, bypass: boolean) => Promise<void>;
   onSaveSettings: (settings: GlobalDraft) => Promise<boolean>;
 }
 
@@ -79,6 +82,7 @@ interface ProfileDraft {
   codingGuidelines: string;
   routingHint: string;
   workspaceMode: GeminiWorkspaceMode;
+  writable: boolean;
 }
 
 interface NewProfileDraft {
@@ -86,6 +90,10 @@ interface NewProfileDraft {
   name: string;
   engine: WorkerEngine;
   workspaceMode: GeminiWorkspaceMode;
+  model: string;
+  routingHint: string;
+  codingGuidelines: string;
+  writable: boolean;
 }
 
 export type SettingsGroup = "profiles" | "workspace" | "environment";
@@ -97,11 +105,14 @@ export class RegistryPanelController {
   private expandedDetails = new Set<string>();
   private latestSnapshot: DashboardSnapshot | null = null;
   private createFormOpen = false;
+  private editing: string | null = null;
+  private routesDraft: DashboardSnapshot["routingDefaults"] | null = null;
   private createDraft: NewProfileDraft = {
     id: "",
     name: "",
     engine: "codex_cli",
     workspaceMode: "share",
+    model:"", writable:false, routingHint:"",codingGuidelines:"",
   };
   private confirmingDeleteId: string | null = null;
 
@@ -111,7 +122,18 @@ export class RegistryPanelController {
   ) {}
 
   public isDirty(): boolean {
-    return this.globalDraft !== null || this.profileDrafts.size > 0 || this.createFormOpen;
+    return this.globalDraft !== null || this.routesDraft !== null || this.profileDrafts.size > 0 || this.createFormOpen;
+  }
+  get editingProfileId() { return this.editing ?? undefined; }
+
+  public reset(): void {
+    this.globalDraft = this.latestSnapshot = null;
+    this.profileDrafts.clear();
+    this.expandedDetails.clear();
+    this.closeCreateForm();
+    this.confirmingDeleteId = null;
+    this.editing=null;this.routesDraft=null;
+    this.mount.replaceChildren();
   }
 
   public selectGroup(group: SettingsGroup): void {
@@ -122,6 +144,8 @@ export class RegistryPanelController {
   public clearDraft(cardKey: "global" | string): void {
     if (cardKey === "global") {
       this.globalDraft = null;
+    } else if (cardKey === "routes") {
+      this.routesDraft=null;
     } else {
       this.profileDrafts.delete(cardKey);
     }
@@ -134,6 +158,7 @@ export class RegistryPanelController {
       name: "",
       engine: "codex_cli",
       workspaceMode: "share",
+      model:"", writable:false, routingHint:"",codingGuidelines:"",
     };
   }
 
@@ -155,7 +180,8 @@ export class RegistryPanelController {
       return;
     }
 
-    this.mount.innerHTML = "";
+    const focusId=this.mount.contains(document.activeElement) ? (document.activeElement as HTMLElement).dataset.edit : undefined;
+    this.mount.replaceChildren();
     if (!snapshot) {
       this.mount.append(el("p", "empty", "正在加载配置…"));
       return;
@@ -172,29 +198,80 @@ export class RegistryPanelController {
       this.createFormOpen = !this.createFormOpen;
       this.render(this.latestSnapshot, false);
     });
-    groupHead.append(el("h2", "canvas-heading", "执行者配置"), addBtn);
+    groupHead.append(el("h2", "canvas-heading", "执行者"), addBtn);
     profileGroup.append(groupHead);
 
-    const catalogStatus = snapshot.modelCatalogStatus;
-    if (catalogStatus.source !== "live") {
-      const message = catalogStatus.source === "cached"
-        ? `模型列表来自上次检测${catalogStatus.updatedAt ? "（" + new Date(catalogStatus.updatedAt).toLocaleString() + "）" : ""}。`
-        : "尚未取得本机模型列表。可选择跟随 Codex 配置，或重新检测。";
-      const status = el("p", "muted", catalogStatus.error ? `${message} ${catalogStatus.error}` : message);
-      profileGroup.append(status);
-    }
-
-    const profileGrid = el("div", "panel-grid");
     if (this.createFormOpen) {
-      profileGrid.append(this.renderCreateProfilePanel());
+      profileGroup.append(this.renderCreateProfilePanel(snapshot));
     }
+    const profileGrid = el("div", "executor-table");
+    profileGrid.setAttribute("role","table");
+    profileGrid.setAttribute("aria-label","执行者配置");
+    const headings = ["配置名称","Harness","所选模型","启用状态","运行状态","配置"];
+    const header=el("div","executor-row executor-columns");
+    header.setAttribute("role","row");
+    for(const title of headings){const c=el("span",undefined,title);c.setAttribute("role","columnheader");header.append(c);}
+    profileGrid.append(header);
     for (const profile of snapshot.profiles) {
-      if (profile.codingGuidelines !== undefined) {
-        profileGrid.append(this.renderProfilePanel({ ...profile, codingGuidelines: profile.codingGuidelines }, snapshot));
+      const row=el("div","executor-row");
+      row.setAttribute("role","row");
+      const modify=button(this.editing===profile.id ? "收起" : "配置","btn btn-quiet");
+      modify.setAttribute("aria-label",modify.textContent+" "+profile.name);
+      modify.setAttribute("aria-expanded",String(this.editing===profile.id));
+      modify.onclick=()=>{
+        this.editing=this.editing===profile.id ? null : profile.id;
+        this.render(this.latestSnapshot);
+        this.mount.querySelector<HTMLButtonElement>('[data-edit="'+CSS.escape(profile.id)+'"]')?.focus({preventScroll:true});
+        if (this.editing && profile.codingGuidelines === undefined) this.callbacks.onReadProfile();
+      };
+      modify.dataset.edit=profile.id;
+      const values = [profile.name,harnessNames[profile.engine],modelLabel(profile),profile.enabled?"已启用":"已停用",readiness(profile,snapshot)];
+      for(const [idx,value] of values.entries()){
+        const cell=el("span","executor-cell");cell.setAttribute("role","cell");cell.dataset.label=headings[idx]!;
+        cell.append(el(idx===0?"strong":"span",idx===2?"model-choice":undefined,value));row.append(cell);
+      }
+      const action=el("div","executor-action");action.setAttribute("role","cell");action.append(modify);row.append(action);
+      profileGrid.append(row);
+      if(this.editing===profile.id){
+        const editor=el("div","executor-editor");editor.setAttribute("role","row");
+        const cell=el("div");cell.setAttribute("role","cell");cell.setAttribute("aria-colspan","6");
+        cell.append(profile.codingGuidelines === undefined ? el("p","muted","正在读取配置…") :
+          this.renderProfilePanel({...profile,codingGuidelines:profile.codingGuidelines},snapshot));
+        editor.append(cell);profileGrid.append(editor);
       }
     }
-    profileGroup.append(profileGrid);
+    profileGroup.append(profileGrid,this.routing(snapshot));
     this.mount.append(profileGroup);
+    if (focusId) this.mount.querySelector<HTMLElement>('[data-edit="'+CSS.escape(focusId)+'"]')?.focus({preventScroll:true});
+  }
+
+  private routing(snapshot: DashboardSnapshot) {
+    const group=el("section","panel route-settings");
+    group.append(panelTitle("默认派单"));
+    const draft={...snapshot.routingDefaults,...this.routesDraft};
+    const options=el("div","field-grid");
+    const labels = {frontend:"前端实施",backend:"后端实施",search:"搜索与探索",reviewCodex:"审查 Codex 的改动",reviewGemini:"审查 Gemini 的改动"};
+    const save=button("保存默认派单","btn btn-primary");save.hidden=!this.routesDraft;
+    for(const key of Object.keys(labels) as (keyof typeof labels)[]){
+      const select=el("select");
+      const profiles=snapshot.profiles.filter(p=>p.enabled && (key==="frontend" || key==="backend" ?
+        p.engine==="codex_cli" || (p.engine==="gemini_subagent" && p.writable) :
+        key==="search" ? p.engine!=="gemini_subagent" : p.engine!=="dsh_cli"));
+      for(const p of profiles)select.add(new Option(p.name+" · "+harnessNames[p.engine],p.id));
+      if(draft[key] && !profiles.some(p=>p.id===draft[key])){
+        const current=snapshot.profiles.find(p=>p.id===draft[key]);
+        const saved=new Option((current?.name || draft[key])+"（待配置）",draft[key]); saved.disabled=true;select.add(saved);
+      }
+      select.value=draft[key];
+      select.onchange=()=>{
+        draft[key]=select.value;
+        this.routesDraft={...draft};
+        save.hidden=false;
+      };
+      options.append(field(labels[key],select));
+    }
+    bindAsync(save,async()=>{await this.callbacks.onSaveRoutes(draft);});
+    group.append(options,save);return group;
   }
 
   private renderCodexProbePanel(snapshot: DashboardSnapshot): HTMLElement {
@@ -210,7 +287,7 @@ export class RegistryPanelController {
     panel.append(head);
 
     if (probe.ready) {
-      const ready = el("p", "status-line", `已就绪 · ${probe.version ?? "Codex CLI"}`);
+      const ready = el("p", "status-line", `已检测 CLI · ${probe.version ?? "Codex CLI"}`);
       ready.title = probe.selectedPath ?? "";
       panel.append(ready);
     } else {
@@ -255,7 +332,22 @@ export class RegistryPanelController {
     hint.append(el("span", "mono", snapshot.hostConfigFilePath));
     panel.append(hint);
 
-    return panel;
+    const catalogStatus = snapshot.modelCatalogStatus;
+    panel.append(el("p", "muted", ["Codex 模型目录", catalogStatus.source, catalogStatus.updatedAt && localTime(catalogStatus.updatedAt),catalogStatus.error].filter(Boolean).join(" · ")));
+    const dsh=el("section","panel");
+    const dshProbe=button("检测 DSH","btn btn-quiet");bindAsync(dshProbe,this.callbacks.onProbeDsh);
+    const dh=el("div","panel-head");dh.append(panelTitle("DeepSeek DSH"),dshProbe);
+    const health=snapshot.dshHealth;
+    const details=el("dl","facts");
+    for(const [label,value] of [["状态",({ready:"可派发",detected:"已检测，待验证",unavailable:"不可用"} as const)[health.status]],["版本",health.version],
+      ["路径",health.path],["检测时间",health.checkedAt && localTime(health.checkedAt)],["诊断",health.error]]){
+      if(!label || !value) continue;
+      const fact=el("div","fact");fact.append(el("dt",undefined,label),el("dd",undefined,value));details.append(fact);
+    }
+    dsh.append(dh,details);
+    const environment=el("div","registry-groups");environment.append(panel,dsh);
+
+    return environment;
   }
 
   private renderGlobalSettingsPanel(snapshot: DashboardSnapshot): HTMLElement {
@@ -317,7 +409,6 @@ export class RegistryPanelController {
     const flags = el("div", "flag-row");
     flags.append(
       checkbox("允许可写 Codex 工单联网", draft.codexNetworkAccess, checked => update("codexNetworkAccess", checked)),
-      checkbox("主调度只读模式", draft.orchestratorReadOnly, checked => update("orchestratorReadOnly", checked)),
       checkbox("完工后自动回推原对话", draft.autoRelayOnComplete, checked => update("autoRelayOnComplete", checked))
     );
     const capacityInput = (key: "maxNormalConcurrency" | "maxFollowupConcurrency", min: number, max: number) => {
@@ -339,17 +430,7 @@ export class RegistryPanelController {
     const advanced = this.disclosure("capacity", "高级：并发容量");
     advanced.append(capacityGrid, el("p", "muted", "已有工单追问优先使用常规槽，满后使用预留槽。"));
     form.append(grid, flags, advanced);
-    const sessions = snapshot.sessions ?? [];
-    if (sessions.length) {
-      const section = this.disclosure("guard-sessions", "会话临时放行");
-      for (const session of sessions) {
-        section.append(checkbox([session.id, new Date(session.activatedAt).toLocaleString(), session.reason, ...session.related].join(" · "), Boolean(session.bypassReadOnly), value => void this.callbacks.onSessionBypass(session.id, value)));
-      }
-      const clean = button("清理过期会话");
-      clean.onclick = this.callbacks.onCleanSessions;
-      section.append(clean);
-      form.append(section);
-    }
+    form.prepend(callout("info", "本地集成交付", "每阶段通过审核后进入集成副本。主对话记录你的终验决定后，插件按决定合并或放弃。"));
     panel.append(form);
 
     const saveBtn = button("保存全局设置");
@@ -364,7 +445,7 @@ export class RegistryPanelController {
     return panel;
   }
 
-  private renderCreateProfilePanel(): HTMLElement {
+  private renderCreateProfilePanel(snapshot: DashboardSnapshot): HTMLElement {
     const panel = el("section", "panel profile-panel");
     const head = el("div", "panel-head");
     head.append(panelTitle("新建执行者"));
@@ -388,7 +469,9 @@ export class RegistryPanelController {
 
     const engineSelect = el("select");
     engineSelect.add(new Option("Codex CLI", "codex_cli"));
-    engineSelect.add(new Option("Gemini 原生子代理（沿用当前对话模型）", "gemini_subagent"));
+    engineSelect.add(new Option(harnessNames.gemini_subagent, "gemini_subagent"));
+    engineSelect.add(new Option(harnessNames.dsh_cli, "dsh_cli"));
+    engineSelect.dataset.createHarness="true";
     engineSelect.value = this.createDraft.engine;
 
     const wsModeSelect = el("select");
@@ -405,17 +488,34 @@ export class RegistryPanelController {
 
     engineSelect.addEventListener("change", () => {
       this.createDraft.engine = engineSelect.value as WorkerEngine;
-      geminiFields.hidden = this.createDraft.engine !== "gemini_subagent";
+      this.createDraft.model=this.createDraft.engine==="gemini_subagent" ? "inherit" : "";
+      this.createDraft.writable=false;
+      this.render(this.latestSnapshot);
+      this.mount.querySelector<HTMLSelectElement>("[data-create-harness]")?.focus();
     });
+    const model=modelPicker(this.createDraft.engine,this.createDraft.model,snapshot);
+    model.onchange=()=>{this.createDraft.model=model.value;};
+    const writable=checkbox("允许隔离实施",this.createDraft.writable,value=>{
+      this.createDraft.writable=value;
+      if(value)this.createDraft.workspaceMode="branch";
+      wsModeSelect.disabled=value;wsModeSelect.value=this.createDraft.workspaceMode;
+    });
+    wsModeSelect.disabled=this.createDraft.writable;
+    geminiFields.append(writable);
+    const duty=el("input");duty.value=this.createDraft.routingHint;
+    duty.oninput=()=>{this.createDraft.routingHint=duty.value;};
+    const instructions=el("textarea");instructions.value=this.createDraft.codingGuidelines;
+    instructions.oninput=()=>{this.createDraft.codingGuidelines=instructions.value;};
 
     const form = el("div", "form-stack");
     const grid = el("div", "field-grid");
     grid.append(
       field("执行者 ID", idInput),
       field("名称", nameInput),
-      field("引擎", engineSelect)
+      field("Harness", engineSelect),
+      field(this.createDraft.engine==="gemini_subagent" ? "宿主模型档位" : "执行模型",model)
     );
-    form.append(grid, geminiFields);
+    form.append(grid, geminiFields,field("职责",duty),field("执行提示词",instructions));
     panel.append(form);
 
     const cancelBtn = button("取消", "btn btn-quiet");
@@ -429,8 +529,9 @@ export class RegistryPanelController {
         id: this.createDraft.id.trim().toLowerCase(),
         name: this.createDraft.name.trim(),
         engine: this.createDraft.engine,
+        model:this.createDraft.model, codingGuidelines:this.createDraft.codingGuidelines,routingHint:this.createDraft.routingHint,
         ...(this.createDraft.engine === "gemini_subagent"
-          ? { workspaceMode: this.createDraft.workspaceMode }
+          ? { workspaceMode: this.createDraft.workspaceMode, writable:this.createDraft.writable }
           : {}),
       });
       if (ok) {
@@ -461,6 +562,7 @@ export class RegistryPanelController {
           codingGuidelines: profile.codingGuidelines,
           routingHint: profile.routingHint,
           workspaceMode: profile.workspaceMode ?? "share",
+          writable: profile.writable ?? false,
         };
 
     const panel = el("section", "panel profile-panel");
@@ -469,7 +571,7 @@ export class RegistryPanelController {
 
     const markProfileDirty = () => {
       const dirty = (Object.keys(draft) as Array<keyof ProfileDraft>).some(key =>
-        draft[key] !== (key === "workspaceMode" ? profile.workspaceMode ?? "share" : profile[key]));
+        draft[key] !== (key === "workspaceMode" ? profile.workspaceMode ?? "share" : key==="writable" ? profile.writable ?? false : profile[key]));
       if (dirty) this.profileDrafts.set(profile.id, { ...draft });
       else this.profileDrafts.delete(profile.id);
       draftBadge.hidden = saveBtn.hidden = !dirty;
@@ -481,7 +583,7 @@ export class RegistryPanelController {
     const engineTag = el(
       "span",
       "mono",
-      `${profile.id} · ${profile.engine === "codex_cli" ? "Codex" : "当前对话模型"}`
+      `${profile.id} · ${harnessNames[profile.engine]}`
     );
     titleStack.append(panelTitle(draft.name), engineTag, draftBadge);
     head.append(
@@ -522,7 +624,6 @@ export class RegistryPanelController {
     form.append(field("显示名称", nameInput));
     saveBtn.disabled = !canSaveProfile();
 
-    const flags = el("div", "flag-row");
     if (profile.engine === "codex_cli") {
       const effortSelect = el("select");
       const effortError = el("p", "muted");
@@ -548,17 +649,7 @@ export class RegistryPanelController {
         markProfileDirty();
       });
 
-      const modelSelect = el("select");
-      modelSelect.add(new Option("跟随 Codex 配置", ""));
-      for (const m of snapshot.modelCatalog) {
-        modelSelect.add(new Option(m.label || m.id, m.id));
-      }
-      if (draft.model && !snapshot.modelCatalog.some((model) => model.id === draft.model)) {
-        const saved = new Option(`${draft.model}（当前目录未列出）`, draft.model);
-        saved.disabled = true;
-        modelSelect.add(saved);
-      }
-      modelSelect.value = draft.model;
+      const modelSelect = modelPicker(profile.engine,draft.model,snapshot);
       const speedHint = el("p", "muted");
       speedHint.id = `codex-speed-model-${profile.id}`;
       speedHint.setAttribute("role", "status");
@@ -592,43 +683,41 @@ export class RegistryPanelController {
         field("推理档位", effortSelect)
       );
       form.append(grid, speedHint, effortError);
-      flags.append(checkbox(workerSubagentsLabel, draft.allowSubagents, (checked) => {
-        draft.allowSubagents = checked;
-        syncEffortOptions();
-        markProfileDirty();
-      }));
-    } else {
+    } else if (profile.engine==="gemini_subagent") {
+      const choice=modelPicker(profile.engine,draft.model,snapshot);
+      choice.onchange=()=>{draft.model=choice.value;markProfileDirty();};
+      form.append(field("宿主模型档位",choice));
       const wsModeSelect = el("select");
       wsModeSelect.add(new Option("共享底层仓 (share)", "share"));
       wsModeSelect.add(new Option("隔离克隆 (branch)", "branch"));
       wsModeSelect.value = draft.workspaceMode;
+      wsModeSelect.disabled = draft.writable;
       wsModeSelect.addEventListener("change", () => {
         draft.workspaceMode = wsModeSelect.value as GeminiWorkspaceMode;
         markProfileDirty();
       });
 
       const grid = el("div", "field-grid");
-      grid.append(field("工作副本模式", wsModeSelect));
+      grid.append(field("工作副本模式", wsModeSelect),checkbox("允许隔离实施",draft.writable,value=>{
+        draft.writable=value;
+        if(value)draft.workspaceMode="branch";
+        wsModeSelect.value=draft.workspaceMode;wsModeSelect.disabled=value;markProfileDirty();
+      }));
       form.append(grid);
+    } else {
+      const choice=modelPicker(profile.engine,draft.model,snapshot);
+      choice.onchange=()=>{draft.model=choice.value;markProfileDirty();};
+      form.append(field("执行模型",choice));
     }
 
-    flags.append(
-      checkbox("交付前审核改动", draft.requireReview, (checked) => {
-        draft.requireReview = checked;
-        markProfileDirty();
-      })
-    );
-    form.append(flags);
 
-    const guidelines = this.disclosure(`guidelines-${profile.id}`, "编码与审核规范");
+
     const text = el("textarea");
     text.value = draft.codingGuidelines;
     text.oninput = () => {
       draft.codingGuidelines = text.value;
       markProfileDirty();
     };
-    guidelines.append(field("规范文本", text));
-    form.append(guidelines);
 
     const hintArea = el("textarea");
     hintArea.value = draft.routingHint;
@@ -636,9 +725,7 @@ export class RegistryPanelController {
       draft.routingHint = hintArea.value;
       markProfileDirty();
     });
-    const routing = this.disclosure(`routing-${profile.id}`, "路由专长");
-    routing.append(field("提供给主调度的指引", hintArea));
-    form.append(routing);
+    form.append(field("职责",hintArea),field("执行提示词",text));
 
     bindAsync(saveBtn, async () => {
       const latest = this.latestSnapshot;
@@ -653,12 +740,11 @@ export class RegistryPanelController {
         enabled: draft.enabled,
         model: draft.model,
         reasoningEffort: draft.reasoningEffort,
-        allowSubagents: draft.allowSubagents,
-        requireReview: draft.requireReview,
+
         codingGuidelines: draft.codingGuidelines,
         routingHint: draft.routingHint,
         ...(profile.engine === "gemini_subagent"
-          ? { workspaceMode: draft.workspaceMode }
+          ? { workspaceMode: draft.workspaceMode, writable:draft.writable }
           : {}),
       });
     }, canSaveProfile);

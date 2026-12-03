@@ -31,17 +31,19 @@ export function inspectTicketWorkspace(ticket: TicketRecord, includeChanges = tr
     workspaceState = "unsampled";
   } else {
     try {
-      changes = listTicketChanges(ticket.id, ticket.worktreePath, ticket.baseCommitSha);
-      const headChanged = changes.headCommitSha !== ticket.baseCommitSha;
+      const hostReport = report && ticket.engine === "gemini_subagent";
+      const checkoutBase = hostReport ? ticket.originHeadSha ?? ticket.baseCommitSha : ticket.baseCommitSha;
+      changes = listTicketChanges(ticket.id, ticket.worktreePath, checkoutBase);
+      const headChanged = changes.headCommitSha !== checkoutBase;
       workspaceState = changes.totalFiles > 0 || headChanged ? "dirty" : "clean";
       if (hasCurrentDelivery(ticket) && ticket.deliveredCommitSha) {
         savedDrift = !ticket.deliveredBranch || savedWorkspaceDrift(ticket.workspaceRoot, ticket.worktreePath, ticket.branchName,
           ticket.deliveredBranch, ticket.deliveredCommitSha);
         workspaceState = savedDrift ? "dirty" : "clean";
       }
-      if (publishingReport && workspaceState === "dirty") {
+      if (publishingReport && workspaceState === "dirty" && !(hostReport && ticket.geminiWorkspaceMode === "share" && !headChanged)) {
         const commits = headChanged
-          ? `，提交已从 ${ticket.baseCommitSha.slice(0, 12)} 偏离至 ${changes.headCommitSha.slice(0, 12)}`
+          ? `，提交已从 ${checkoutBase.slice(0, 12)} 偏离至 ${changes.headCommitSha.slice(0, 12)}`
           : "";
         reportBlockedReason = `审查工作区存在改动（${changes.totalFiles} 个文件变化${commits}），工作区已保留。`;
       }
@@ -61,6 +63,6 @@ export function inspectTicketWorkspace(ticket: TicketRecord, includeChanges = tr
       changes && changes.snapshotHash !== ticket.approvedSnapshotHash),
     reportBlockedReason,
     reportCleanupPending: report && ticket.status === "archived" && Boolean(ticket.reportUri) &&
-      ticket.engine === "codex_cli" && !ticket.worktreeCleaned,
+      ticket.engine !== "gemini_subagent" && !ticket.worktreeCleaned,
   };
 }

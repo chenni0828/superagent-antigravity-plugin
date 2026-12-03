@@ -37,8 +37,11 @@ export class CompletionNotifierSidecar {
       await execute(exe, [...prefix, "send-message", row.conversationId!, row.message], { windowsHide: true, timeout: 30_000 });
     } catch (cause) {
       // execFile's error message includes the complete argv.
-      const code = (cause as NodeJS.ErrnoException).code;
-      const reason = code ? `AgentAPI 发送失败（${code}）` : "AgentAPI 启动或发送失败，请检查可执行文件。";
+      const error = cause as NodeJS.ErrnoException & { stderr?: string; killed?: boolean };
+      const stage = error.killed ? "发送超时" : typeof error.code === "string" ? "启动失败" : "投递失败";
+      // argv contains the wakeup text. Keep only a bounded diagnostic from stderr.
+      const detail = String(error.stderr ?? "").split(/\r?\n/).find(line => line.trim() && !line.includes(row.message))?.slice(0, 320);
+      const reason = `AgentAPI ${stage}（${error.code ?? "unknown"}）${detail ? " · " + detail : ""}`;
       failNotificationAttempt(this.storage, row.id, row.leaseUntil, reason);
       return true;
     }

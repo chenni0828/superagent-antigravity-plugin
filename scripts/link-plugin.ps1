@@ -25,7 +25,7 @@ function Assert-LocalPath([string]$candidate, [switch]$AllowRootLink) {
   }
 }
 $release = @("plugin.json","mcp_config.json","hooks.json","assets\logo.svg","rules\AGENTS.md",
-  "skills\superagent-orchestrator\SKILL.md","skills\superagent-orchestrator\references\gemini-worker.md","skills\superagent-orchestrator\references\report.md",
+  "skills\superagent\SKILL.md","skills\superagent\references\gemini-worker.md","skills\superagent\references\report.md",
   "sidecars\completion-notifier\sidecar.json","dist\server\index.js","dist\server\index.js.map",
   "dist\server\worker-output.schema.json","dist\sidecars\completion-notifier.js","dist\hooks\orchestrator-guard.js","dist\ui\console.html")
 if (!$Remove) { foreach ($rel in $release) {
@@ -54,6 +54,11 @@ if ($Remove) {
   exit 0
 }
 $oldWaiter = Join-Path $targetDir "agents\superagent-codex-waiter.md"
+foreach ($rel in @("skills\superagent-orchestrator\SKILL.md","skills\superagent-orchestrator\references\gemini-worker.md","skills\superagent-orchestrator\references\report.md")) {
+  $obsolete = Join-Path $targetDir $rel
+  Assert-LocalPath $obsolete
+  if (Test-Path -LiteralPath $obsolete -PathType Leaf) { Remove-Item -LiteralPath $obsolete -Force }
+}
 Assert-LocalPath $oldWaiter
 if (Test-Path -LiteralPath $oldWaiter -PathType Leaf) { Remove-Item -LiteralPath $oldWaiter -Force }
 if (Test-Path -LiteralPath $targetDir) {

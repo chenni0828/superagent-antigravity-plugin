@@ -1,4 +1,7 @@
 import { once } from "node:events";
+import { createRunCache, cacheEnvironment, cleanRunCache } from "./run-cache.js";
+import { recordSandboxFailure, runtimeCapabilityNotes } from "./capabilities.js";
+import { executionSandbox } from "../workflow/validation.js";
 import { execFile, spawn, type ChildProcess } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
@@ -25,6 +28,7 @@ import { collectCodexCandidates, getAppxPaths, probeCodexCli, probeSubagentFeatu
 import { discoverCodexModels } from "./model-catalog.js";
 import {
   buildCodexSpawnSpec,
+  formatWindowsCmdCommand,
   buildWorkerPrompt,
 } from "./command-builder.js";
 import {
@@ -269,7 +273,8 @@ export class CodexWorkerRunner {
     const reasoningEffort = input.reasoningEffortOverride === undefined
       ? ticket.reasoningEffortUsed
       : input.reasoningEffortOverride;
-    const allowSubagents = input.allowSubagentsOverride ?? ticket.allowSubagents;
+    if (input.allowSubagentsOverride) throw new Error("独立任务须由原主对话派发。");
+    const allowSubagents = false;
 
     const effortCheck = validateReasoningEffortForModel(
       model,
@@ -311,7 +316,7 @@ export class CodexWorkerRunner {
     if (!activeProbe.ready) activeProbe = this.probe(true);
     if (!activeProbe.selectedPath) throw new Error(activeProbe.error ?? "未找到可用的本机 Codex CLI 可执行文件");
     const config = this.registry.getConfig();
-    const sandbox = ticket.deliverableKind === "report" ? "read-only" : config.codexSandbox;
+    const sandbox = executionSandbox(this.storage, ticket, config.codexSandbox);
     const isResume = Boolean(ticket.codexThreadId);
     // An inherited model can be overridden by the ticket worktree's Codex configuration.
     const explicitModel = !isResume && config.codexSpeed === "fast" && model
@@ -358,7 +363,7 @@ export class CodexWorkerRunner {
       ticketId: ticket.id,
       title: ticket.title,
       mandate: ticket.mandate,
-      instruction: input.prompt,
+      instruction: input.prompt + runtimeCapabilityNotes(this.storage, ticket.workspaceRoot, ticket.originConversation, ticket.profileId, sandbox),
       reportOnly: ticket.deliverableKind === "report",
       allowSubagents,
       codingGuidelines: ticket.codingGuidelines,
@@ -383,13 +388,20 @@ export class CodexWorkerRunner {
 
     let child: ChildProcess;
     try {
+      const env = buildWorkerEnv(process.env);
+      if (sandbox === "workspace-write") {
+        const cache = createRunCache(this.storage, run.runId);
+        Object.assign(env, cacheEnvironment(cache));
+        spec.codexArgs.splice(-1, 0, "-c", `sandbox_workspace_write.writable_roots=${JSON.stringify([cache])}`);
+        if (spec.windowsVerbatimArguments) spec.args[3] = formatWindowsCmdCommand(activeProbe.selectedPath, spec.codexArgs);
+      }
       child = spawn(spec.command, spec.args, {
         cwd: spec.cwd,
         shell: false,
         windowsHide: true,
         windowsVerbatimArguments: spec.windowsVerbatimArguments,
         stdio: ["pipe", "pipe", "pipe"],
-        env: buildWorkerEnv(process.env),
+        env,
       });
     } catch (err: unknown) {
       this.tickets.failRun(
@@ -410,6 +422,8 @@ export class CodexWorkerRunner {
     const stderrChunks: string[] = [];
 
     const parser = new CodexJsonlParser({
+      onCommandCompleted: (command, exitCode, output) => this.tickets.recordCommand(ticket.id, run.runId, command, exitCode, output),
+      onCommandFailure: diagnostic => recordSandboxFailure(this.storage, ticket, run.runId, sandbox, diagnostic),
       onThreadStarted: (tid) => {
         this.tickets.attachCodexThreadId(ticket.id, run.runId, tid, speedRequest.speed);
       },
@@ -451,6 +465,8 @@ export class CodexWorkerRunner {
           // Ignore temp cleanup failure.
         }
         resolve(finalTicket);
+        try { cleanRunCache(this.storage, run.runId); }
+        catch (error) { this.tickets.appendEvent(ticket.id, run.runId, "warn", "cache_cleanup_pending", (error as Error).message); }
 
         if (drainMode === "all") {
           this.tryDrainQueuedFollowup(ticket.id, true);

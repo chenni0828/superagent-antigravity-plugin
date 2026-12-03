@@ -2,6 +2,7 @@ import crypto from "node:crypto";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
 
 export interface GitCommandResult {
   stdout: string;
@@ -71,6 +72,17 @@ export function ensureCommitIdentityArgs(repoRoot: string): string[] {
     }
   }
   return args;
+}
+
+export function withRepositoryLock<T>(repo: string, operation: "main" | "cleanup" | "integration", action: () => T): T {
+  // Multiple conversations can manage one Git checkout from distinct plugin
+  // databases. SQLite provides a process-death-safe OS lock for each operation.
+  const common = runGit(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).stdout.trim();
+  const lock = new DatabaseSync(path.join(common, "superagent-" + operation + ".lock"));
+  try {
+    lock.exec("PRAGMA busy_timeout=5000; BEGIN IMMEDIATE");
+    return action();
+  } finally { lock.close(); }
 }
 
 export interface RepoInfo {
@@ -282,6 +294,14 @@ export function verifyExistingWorktree(
       `目标目录未在主仓库 git worktree 列表中登记（可能是无关嵌套仓库或损坏目录），拒绝复用: ${resolvedWorktree}`
     );
   }
+  const metadata = runGit(resolvedWorktree, ["rev-parse", "--absolute-git-dir"]).stdout.trim();
+  const pointer = path.join(resolvedWorktree, ".git");
+  const backref = path.join(metadata, "gitdir");
+  const common = (root: string) => canonicalPath(runGit(root, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).stdout.trim());
+  if (!fs.lstatSync(pointer).isFile() || !fs.existsSync(backref) || common(repoRoot) !== common(resolvedWorktree) ||
+      canonicalPath(path.resolve(metadata, fs.readFileSync(backref, "utf8").trim())) !== canonicalPath(pointer)) {
+    throw new Error("工作副本的实际 Git 归属与登记不符。");
+  }
 
   const actualBranch = matched.branchRef?.startsWith("refs/heads/")
     ? matched.branchRef.slice("refs/heads/".length)
@@ -413,6 +433,39 @@ export function planTicketWorktree(repo: string, ticketId: string, detached: boo
 
 export class TicketWorkspaceOccupiedError extends Error {}
 
+// Record conventional, reproducible outputs of the projects actually checked out.
+// Keep the registration in Git's private worktree directory, outside the worker checkout.
+function registerBuildCaches(worktree: string): void {
+  const manifest = cacheRegistrationFile(worktree);
+  if (fs.existsSync(manifest)) return;
+  const markers = runGit(worktree, ["ls-files", "-z", "--", ":(glob)**/Cargo.toml",
+    ":(glob)**/package.json", ":(glob)**/build.gradle", ":(glob)**/build.gradle.kts"]).stdout;
+  const roots = new Set<string>();
+  for (const file of markers.split("\0").filter(Boolean)) {
+    const dir = path.posix.dirname(file);
+    const marker = path.posix.basename(file);
+    const names = marker === "Cargo.toml" ? ["target"] : marker === "package.json" ? ["node_modules"] : [".gradle", "build"];
+    for (const name of names) roots.add(path.posix.join(dir, name));
+  }
+  fs.writeFileSync(manifest, JSON.stringify([...roots]), { flag: "wx" });
+}
+
+function cacheRegistrationFile(worktree: string): string {
+  const directory = runGit(worktree, ["rev-parse", "--absolute-git-dir"]).stdout.trim();
+  return path.join(directory, "superagent-build-caches.json");
+}
+
+export function assertIgnoredFilesReclaimable(worktree: string): void {
+  const ignored = runGit(worktree, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"], { maxBuffer: Infinity }).stdout;
+  if (!ignored) return;
+  const manifest = cacheRegistrationFile(worktree);
+  const roots: string[] = fs.existsSync(manifest) ? JSON.parse(fs.readFileSync(manifest, "utf8")) : [];
+  const sensitive = /(?:^|\/)(?:\.env(?:\.[^/]*)?|credentials(?:\.[^/]*)?|id_(?:rsa|ed25519)|[^/]+\.(?:key|pem|pfx|p12|jks|keystore))$/i;
+  const unknown = ignored.split("\0").find(file => file &&
+    (sensitive.test(file) || !roots.some(root => file.startsWith(root + "/"))));
+  if (unknown) throw new Error("已保留未登记或含敏感资料的忽略文件：" + unknown);
+}
+
 // The database records this exact path, branch and commit before any Git refs or
 // checkout are created. Retrying completes the same plan after an interrupted host.
 export function ensureTicketWorktree(repo: string, ticketId: string, worktreePath: string, branch: string | null, base: string, pinBaseline: boolean) {
@@ -457,12 +510,14 @@ export function ensureTicketWorktree(repo: string, ticketId: string, worktreePat
     }
     verifyReportWorktree(repo, ticketId, worktreePath, branch, base);
   }
+  registerBuildCaches(worktreePath);
 }
 
 export function verifyManagedLocation(repo: string, id: string, worktree: string, branch: string | null): void {
   const slug = path.basename(worktree);
   const expected = path.join(canonicalPath(repo), ".superagent-worktrees", slug);
   if (!(slug === id || slug.replace(/-[a-f0-9]{4}$/, "") === id) || (branch !== null && branch !== "superagent/" + slug) ||
+    fs.lstatSync(path.dirname(worktree), { throwIfNoEntry: false })?.isSymbolicLink() ||
     path.relative(expected, canonicalPath(worktree)) !== "" || fs.lstatSync(worktree, { throwIfNoEntry: false })?.isSymbolicLink()) {
     throw new Error("工作副本路径或分支与工单归属不符");
   }
@@ -493,4 +548,59 @@ export function removeOwnedBranch(repo: string, branch: string, expectedTip: str
   const ref = "refs/heads/" + branch;
   if (listRegisteredWorktrees(repo).some(entry => entry.branchRef === ref)) throw new Error("分支仍由工作副本使用：" + branch);
   runGit(repo, ["update-ref", "--no-deref", "-d", ref, expectedTip]);
+}
+
+// Git on Windows can delete the .git pointer and half a checkout before a locked
+// file makes "worktree remove" fail. Hand off the entire verified tree by one
+// rename. In-progress disposal lives in a private Git directory and can resume
+// with no working Git checkout, even after a process or machine restart.
+export function reclaimOwnedWorktree(repo: string, id: string, wt: string, branch: string | null, sha: string): void {
+  verifyManagedLocation(repo, id, wt, branch);
+  if (sanitizeTicketSlug(id) !== id || !/^[a-f0-9]{40}(?:[a-f0-9]{24})?$/.test(sha)) throw new Error("回收标识无效。");
+  const registration = findRegisteredWorktree(repo, wt);
+  if (registration && (registration.locked || registration.head !== sha ||
+      (branch ? registration.branchRef !== "refs/heads/" + branch : !registration.detached))) {
+    throw new Error("工作副本已锁定或登记与预期提交不符。");
+  }
+  const common = fs.realpathSync.native(runGit(repo, ["rev-parse", "--path-format=absolute", "--git-common-dir"]).stdout.trim());
+  const parent = path.dirname(wt);
+  // git worktrees may be on a different disk from the common Git directory.
+  const anchor = fs.existsSync(parent) && fs.statSync(parent).dev !== fs.statSync(common).dev ? fs.realpathSync.native(parent) : common;
+  const root = path.join(anchor, "superagent-reclaim");
+  const slot = path.join(root, id + "-" + sha);
+  const held = path.join(slot, "worktree");
+  const marker = path.join(slot, "owner");
+  const owner = JSON.stringify({ id, sha, branch, worktree: path.join(canonicalPath(repo), ".superagent-worktrees", path.basename(wt)) });
+  const exists = (file: string) => Boolean(fs.lstatSync(file, { throwIfNoEntry: false }));
+  const requireDirectory = (parent: string, dir: string) => {
+    const info = fs.lstatSync(dir);
+    if (!info.isDirectory() || info.isSymbolicLink() || path.relative(parent, fs.realpathSync.native(dir)) !== path.basename(dir)) {
+      throw new Error("回收目录归属已变化：" + dir);
+    }
+  };
+  if (!exists(wt) && !exists(slot)) {
+    removeOwnedWorktree(repo, id, wt, branch, false, sha);
+    return;
+  }
+  if (!exists(root)) fs.mkdirSync(root);
+  requireDirectory(anchor, root);
+  if (!exists(slot)) fs.mkdirSync(slot);
+  requireDirectory(root, slot);
+  if (!exists(marker)) {
+    if (fs.readdirSync(slot).length) throw new Error("回收目录缺少归属记录。");
+    fs.writeFileSync(marker, owner, { flag: "wx" });
+  }
+  if (fs.lstatSync(marker).isSymbolicLink() || fs.readFileSync(marker, "utf8") !== owner) throw new Error("回收目录归属不符。");
+  if (exists(wt)) {
+    verifyExistingWorktree(repo, wt, branch);
+    if (exists(held)) throw new Error("工作副本路径已被重新占用。");
+    fs.renameSync(wt, held);
+  }
+  removeOwnedWorktree(repo, id, wt, branch, false, sha);
+  if (exists(held)) {
+    requireDirectory(slot, held);
+    fs.rmSync(held, { recursive: true, maxRetries: 2, retryDelay: 50 });
+  }
+  fs.unlinkSync(marker);
+  fs.rmdirSync(slot);
 }

@@ -23,8 +23,8 @@ export function legacyGuidelines(enabled: boolean): string {
 }
 
 export function routingProfile(p: WorkerProfile) {
-  const { id, name, engine, enabled, model, reasoningEffort, allowSubagents, requireReview, routingHint } = p;
-  return { id, name, engine, enabled, model, reasoningEffort, allowSubagents, requireReview, routingHint,
+  const { id, name, engine, enabled, model, reasoningEffort, allowSubagents, requireReview, routingHint, writable } = p;
+  return { id, name, engine, enabled, model, reasoningEffort, allowSubagents, requireReview, routingHint, writable,
     hasCodingGuidelines: Boolean(p.codingGuidelines) };
 }
 
@@ -55,18 +55,44 @@ export const DEFAULT_PROFILES: WorkerProfile[] = [
       "擅长后端逻辑、工程实现、重构与复杂问题定位。",
   },
   {
-    id: "gemini-frontend",
-    name: "Gemini 前端与视觉",
+    id: "gemini-review",
+    name: "宿主只读探索与审查",
     engine: "gemini_subagent",
-    enabled: false,
+    enabled: true,
     model: "",
     reasoningEffort: null,
     allowSubagents: false,
-    requireReview: false,
+    requireReview: true,
     codingGuidelines: "",
     workspaceMode: "share",
     routingHint:
-      "擅长前端页面、组件交互、视觉审美、CSS 响应式布局与动效实现。",
+      "在独立的只读宿主子会话中调查需求，或对冻结提交核对完整变更与验收证据。",
+  },
+  {
+    id: "gemini-frontend",
+    name: "Gemini 前端实现",
+    engine: "gemini_subagent",
+    enabled: true,
+    model: "",
+    reasoningEffort: null,
+    allowSubagents: false,
+    requireReview: true,
+    codingGuidelines: DEFAULT_CODING_GUIDELINES,
+    workspaceMode: "branch",
+    writable: true,
+    routingHint: "在宿主隔离工作副本中实现前端界面和交互，记录验证与截图证据。",
+  },
+  {
+    id: "dsh-research",
+    name: "DSH 搜索与调查",
+    engine: "dsh_cli",
+    enabled: true,
+    model: "",
+    reasoningEffort: null,
+    allowSubagents: false,
+    requireReview: true,
+    codingGuidelines: "记录可核对的原始来源，区分实测、推断及未确认事项。",
+    routingHint: "只读搜索、代码调查与来源核对。",
   },
 ];
 

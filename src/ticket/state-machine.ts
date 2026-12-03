@@ -2,7 +2,9 @@ import type { CompletionStatus, TicketStatus, WorkerOutcome } from "../shared/ty
 
 const ALLOWED_TRANSITIONS: Record<TicketStatus, readonly TicketStatus[]> = {
   queued: ["running", "archived", "stopped", "failed"],
-  running: ["needs_input", "review_required", "ready", "stopped", "failed"],
+  running: ["blocked", "out_of_scope", "needs_input", "review_required", "ready", "stopped", "failed"],
+  blocked: ["running", "archived", "stopped", "failed"],
+  out_of_scope: ["running", "archived", "stopped", "failed"],
   needs_input: ["running", "archived", "stopped", "failed"],
   review_required: ["running", "archived", "ready", "stopped", "failed"],
   ready: ["running", "archived", "stopped"],
@@ -35,6 +37,6 @@ export function mapOutcomeToTicketStatus(
     case "needs_input":
     case "blocked":
     case "out_of_scope":
-      return "needs_input";
+      return outcome;
   }
 }

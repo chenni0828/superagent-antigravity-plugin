@@ -1,4 +1,6 @@
-export type WorkerEngine = "codex_cli" | "gemini_subagent";
+export const WORKER_ENGINES = ["codex_cli", "gemini_subagent", "dsh_cli"] as const;
+export type WorkerEngine = (typeof WORKER_ENGINES)[number];
+export const GEMINI_MODEL_TIERS = ["inherit", "pro", "flash", "flash_lite"] as const;
 export type BaselineMode = "head" | "working_tree" | "ref";
 
 export type GeminiWorkspaceMode = "share" | "branch";
@@ -21,6 +23,8 @@ export type TicketStatus =
   | "queued"
   | "running"
   | "needs_input"
+  | "blocked"
+  | "out_of_scope"
   | "review_required"
   | "ready"
   | "archived"
@@ -74,6 +78,7 @@ export interface WorkerProfile {
   strictAntiDefensive?: boolean;
   routingHint: string;
   workspaceMode?: GeminiWorkspaceMode;
+  writable?: boolean;
 }
 
 export interface SuperAgentConfig {
@@ -138,6 +143,9 @@ export interface TicketRecord {
   originHeadSha: string | null;
   dirtyFileCountAtCreation: number | null;
   appliedCommitSha: string | null;
+  mergeBaseSha: string | null;
+  mergeResultSha: string | null;
+  cleanupError: string | null;
   worktreePath: string | null;
   branchName: string | null;
   sandboxMode: "workspace-write" | "read-only" | null;
@@ -230,7 +238,7 @@ export interface FollowupRecord {
   createdAt: string;
 }
 
-export type CompletionStatus = Extract<TicketStatus, "review_required" | "needs_input" | "ready" | "failed" | "stopped">;
+export type CompletionStatus = Extract<TicketStatus, "review_required" | WorkerOutcome | "failed" | "stopped">;
 
 export interface CompletionNotification {
   id: number;
@@ -290,6 +298,8 @@ export interface FileDiffPage {
 
 export interface WorkspaceApplyResult {
   status: "not_requested" | "empty" | "already_applied" | "applied" | "conflict";
+  beforeSha?: string;
+  afterSha?: string;
   reason?: string;
 }
 

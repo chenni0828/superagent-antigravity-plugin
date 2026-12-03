@@ -71,7 +71,7 @@ export interface ResolvedTicketBaseline {
   baseCommitSha: string;
 }
 
-function snapshotWorkspaceTree(repoRoot: string): string {
+export function snapshotWorkspaceTree(repoRoot: string): string {
   ensureWorktreesExcludedFromGit(repoRoot);
   const entries = [...readWorkspaceStatus(repoRoot).values()];
   const conflict = entries.find(entry => unmergedCodes.has(entry.gitStatusCode));

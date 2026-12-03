@@ -1,5 +1,6 @@
+import { recordValidationTree } from "../workflow/validation.js";
 import { storedProfiles } from "../registry/store.js";
-import { getTicketFileDiff } from "../workspace/diff.js";
+import { getFrozenFileDiff, getTicketFileDiff } from "../workspace/diff.js";
 import { legacyGuidelines } from "../registry/defaults.js";
 import { bindTicketOrigin, type HostOrigin } from "../orchestrator-guard/provenance.js";
 import { enqueueCompletion, withdrawNotifications, selectWaitStrategy } from "../notification/outbox.js";
@@ -91,6 +92,9 @@ function mapTicketRow(row: Record<string, unknown>): TicketRecord {
     originHeadSha: row.origin_head_sha as string | null,
     dirtyFileCountAtCreation: row.dirty_file_count_at_creation as number | null,
     appliedCommitSha: row.applied_commit_sha as string | null,
+    mergeBaseSha: row.merge_base_sha as string | null,
+    mergeResultSha: row.merge_result_sha as string | null,
+    cleanupError: row.cleanup_error as string | null,
     worktreePath: row.worktree_path ? String(row.worktree_path) : null,
     branchName: row.branch_name ? String(row.branch_name) : null,
     sandboxMode: row.sandbox_mode
@@ -357,7 +361,8 @@ export class TicketService {
   public firstRunReceipt(ticketId: string) {
     return this.storage.db.prepare(`SELECT run_id AS runId, status, wait_strategy AS waitStrategy,
       error_message AS error, worker_pid AS workerPid FROM ticket_runs WHERE ticket_id=? ORDER BY rowid LIMIT 1`)
-      .get(ticketId);
+      .get(ticketId) as { runId: string; status: RunStatus; waitStrategy: TicketRunRecord["waitStrategy"];
+        error: string | null; workerPid: number | null } | undefined;
   }
 
   public createTicket(input: CreateTicketInput, origin?: HostOrigin | null, reservedId?: string): TicketRecord {
@@ -481,6 +486,10 @@ export class TicketService {
 
   public fileDiff(args: { ticketId: string; filePath: string; offsetLines?: number; limitLines?: number; offsetChars?: number }, defaultLines: number) {
     const ticket = this.getTicketOrThrow(args.ticketId);
+    if (ticket.deliveryIsCurrent && ticket.deliveredCommitSha && ticket.deliveredSnapshotHash) {
+      return getFrozenFileDiff(ticket.id, ticket.workspaceRoot, ticket.baseCommitSha, ticket.deliveredCommitSha, ticket.deliveredSnapshotHash,
+        args.filePath, args.offsetLines, args.limitLines ?? defaultLines, args.offsetChars);
+    }
     if (!ticket.worktreePath || ticket.worktreeCleaned) throw new Error(`工单 ${ticket.id} 的工作区不可访问或已清理。`);
     return getTicketFileDiff(ticket.id, ticket.worktreePath, ticket.baseCommitSha, args.filePath,
       args.offsetLines ?? 0, args.limitLines ?? defaultLines, args.offsetChars ?? 0);
@@ -494,7 +503,7 @@ export class TicketService {
     });
   }
 
-  public listDispatchTickets(workspaceRoot: string | undefined, includeArchived: boolean, limit: number, offset: number) {
+  public listDispatchTickets(workspaceRoot: string | undefined, includeArchived: boolean, limit: number, offset: number, conversationId?: string) {
     return this.storage.withTransaction(() => {
       const db = this.storage.db;
       let scope = "1";
@@ -506,6 +515,7 @@ export class TicketService {
         scope = "workspace_root IN (SELECT value FROM json_each(?))";
         params.push(JSON.stringify(matches));
       }
+      if (conversationId !== undefined) { scope += " AND origin_conversation=?"; params.push(conversationId); }
       const archived = db.prepare(`SELECT COUNT(*) AS count FROM tickets WHERE ${scope} AND status = 'archived'`).get(...params)!;
       const tickets = db.prepare(`
         SELECT id, substr(title, 1, 160) AS title, status, engine, profile_id AS profileId,
@@ -625,6 +635,20 @@ export class TicketService {
     this.insertEvent(ticketId, runId, level, kind, message, now);
   }
 
+  public recordCommand(ticketId: string, runId: string, command: string, exitCode: number | null, output = "") {
+    this.storage.withTransaction(() => {
+      const id = this.insertEvent(ticketId, runId, exitCode === 0 ? "info" : "warn", "command_execution",
+        `${command.slice(0, 240)} · exit=${exitCode ?? "unknown"}`, new Date().toISOString());
+      const excerpt = output.length <= 4096 ? output : output.slice(0, 1024) + "\n…\n" + output.slice(-3072);
+      this.storage.db.prepare("INSERT INTO command_evidence(event_id,run_id,command,exit_code,output_excerpt) VALUES(?,?,?,?,?)")
+        .run(id, runId, command, exitCode, excerpt);
+      if (exitCode===0) {
+        try { recordValidationTree(this.storage,ticketId,runId,id,command); }
+        catch(error) { this.insertEvent(ticketId,runId,"warn","verification_snapshot_failed",String(error),new Date().toISOString()); }
+      }
+    });
+  }
+
   private insertEvent(
     ticketId: string,
     runId: string | null,
@@ -632,13 +656,13 @@ export class TicketService {
     kind: string,
     message: string,
     createdAt: string
-  ): void {
-    this.storage.db
+  ) {
+    return this.storage.db
       .prepare(
         `INSERT INTO ticket_events (ticket_id, run_id, level, kind, message, created_at)
          VALUES (?, ?, ?, ?, ?, ?)`
       )
-      .run(ticketId, runId, level, kind, message.slice(0, 4000), createdAt);
+      .run(ticketId, runId, level, kind, message.slice(0, 4000), createdAt).lastInsertRowid;
   }
 
   /**
@@ -871,6 +895,11 @@ export class TicketService {
       if (!run || run.ticketId !== ticketId || run.status !== "running" || ticket.activeRunId !== runId) {
         throw new Error(`未找到工单 ${ticketId} 的运行记录 ${runId}`);
       }
+      if (cleaned === ticket.originConversation || (run.subagentConversationId && run.subagentConversationId !== cleaned) ||
+          this.storage.db.prepare("SELECT 1 FROM ticket_runs WHERE subagent_conversation_id=? AND run_id!=?").get(cleaned, runId)) {
+        throw new Error("原生执行者必须使用本轮独立的子代理会话。");
+      }
+      if (run.subagentConversationId === cleaned && (!confirmed || ticket.executionConfirmed)) return ticket;
       this.storage.db
         .prepare(
           "UPDATE ticket_runs SET subagent_conversation_id = ? WHERE run_id = ?"
@@ -1311,9 +1340,7 @@ export class TicketService {
 
   public markDelivered(
     ticketId: string,
-    { deliveredCommitSha, deliveredBranch, snapshotHash }: Pick<DeliveryResult, "deliveredCommitSha" | "deliveredBranch" | "snapshotHash">,
-    worktreeCleaned: boolean,
-    archiveExternal = false
+    { deliveredCommitSha, deliveredBranch, snapshotHash }: Pick<DeliveryResult, "deliveredCommitSha" | "deliveredBranch" | "snapshotHash">
   ): TicketRecord {
     const now = new Date().toISOString();
     const record = () => {
@@ -1321,29 +1348,23 @@ export class TicketService {
       if (ticket.status === "running") {
         throw new Error(`工单 ${ticket.id} 已进入运行状态，拒绝写入交付结果。`);
       }
-      const nextStatus: TicketStatus =
-        ticket.status === "archived" || worktreeCleaned || archiveExternal ? "archived" : "ready";
-      if (nextStatus === "archived") withdrawNotifications(this.storage, ticketId);
-      if (ticket.deliveryIsCurrent && ticket.status === nextStatus &&
+      if (ticket.deliveryIsCurrent &&
           ticket.deliveredCommitSha === deliveredCommitSha && ticket.deliveredBranch === deliveredBranch &&
-          ticket.deliveredSnapshotHash === snapshotHash && ticket.worktreeCleaned === worktreeCleaned) return ticket;
+          ticket.deliveredSnapshotHash === snapshotHash) return ticket;
       const res = this.storage.db
         .prepare(
           `UPDATE tickets
-           SET status = ?,
+           SET status = 'ready',
                delivery_is_current = 1, delivered_commit_sha = ?,
                delivered_branch = ?,
                delivered_snapshot_hash = ?,
-               worktree_cleaned = ?,
                updated_at = ?
            WHERE id = ? AND status != 'running'`
         )
         .run(
-          nextStatus,
           deliveredCommitSha,
           deliveredBranch,
           snapshotHash,
-          worktreeCleaned ? 1 : 0,
           now,
           ticket.id
         );
@@ -1356,7 +1377,7 @@ export class TicketService {
         null,
         "info",
         "ticket_delivered",
-        `成果已提交保存至分支 ${deliveredBranch} (${deliveredCommitSha.slice(0, 10)})，worktree已清理=${worktreeCleaned}${archiveExternal ? "（外部副本已归档）" : ""}`,
+        `成果已保存至分支 ${deliveredBranch} (${deliveredCommitSha.slice(0, 10)})`,
         now
       );
       return this.getTicketOrThrow(ticket.id);

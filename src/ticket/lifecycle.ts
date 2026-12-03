@@ -4,6 +4,7 @@ import path from "node:path";
 import type { SuperAgentAppContext } from "../mcp-server/context.js";
 import type { TicketRecord } from "../shared/types.js";
 import { listTicketChanges } from "../workspace/diff.js";
+import { deleteMergedTicketBranch, mainContainsCommit } from "../workspace/delivery.js";
 import {
   canonicalPath, deleteTicketBaselineRef, findRegisteredWorktree, listRegisteredWorktrees, removeOwnedBranch,
   removeOwnedWorktree, runGit, ticketBaselineRef, verifyExistingWorktree, verifyManagedLocation, verifyReportWorktree
@@ -95,7 +96,8 @@ export function previewLifecycle(ctx: Context, id: string, action: Action) {
       .sort().map(name => path.join(dir, name))) : [];
   const dirty = !!(state.files || state.ignoredCount || state.commits);
   const canDeleteBranch = !!ticket.deliveredBranch && !!ticket.deliveredCommitSha && !state.occupied &&
-    (ticket.deliveredBranch === "superagent/" + id || ticket.deliveredBranch.replace(/-[a-f0-9]{4,8}$/, "") === "superagent/" + id) && ticket.deliveredCommitSha === state.deliveredTip;
+    (ticket.deliveredBranch === "superagent/" + id || ticket.deliveredBranch.replace(/-[a-f0-9]{4,8}$/, "") === "superagent/" + id) &&
+    ticket.deliveredCommitSha === state.deliveredTip && mainContainsCommit(ticket.workspaceRoot, ticket.deliveredCommitSha);
   const token = crypto.createHash("sha256").update(JSON.stringify([action, ticket, state, localFiles])).digest("hex");
   return {
     ticketId: id, action, token, state, dirty, canDeleteBranch, localFiles, worktree: ticket.worktreePath,
@@ -125,7 +127,7 @@ export function executeLifecycle(ctx: Context, id: string, action: Action, optio
   try {
     const state = resources(ticket);
     if (JSON.stringify(state) !== JSON.stringify(plan.state)) throw new Error("工作副本已变化，请重新预览");
-    const preserve = !!state.problem || (action === "archive" && !state.missing && plan.dirty && !options.discard);
+    const preserve = !!state.problem || (!state.missing && plan.dirty && !options.discard);
     if (state.problem) pending.push(state.problem);
     if (preserve && state.baseRef) kept.push(state.baseRef);
     if (ticket.reportUri) kept.push(ticket.reportUri);
@@ -149,7 +151,7 @@ export function executeLifecycle(ctx: Context, id: string, action: Action, optio
     } else if (ticket.branchName && state.branchTip && ticket.branchName !== ticket.deliveredBranch) kept.push(ticket.branchName);
     if (ticket.deliveredBranch) {
       if (options.deleteBranch && !preserve) {
-        removeOwnedBranch(ticket.workspaceRoot, ticket.deliveredBranch, ticket.deliveredCommitSha!);
+        deleteMergedTicketBranch(ticket.workspaceRoot, ticket.deliveredBranch, ticket.deliveredCommitSha!);
         removed.push(ticket.deliveredBranch);
       } else kept.push(ticket.deliveredBranch);
     }

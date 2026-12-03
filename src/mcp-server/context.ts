@@ -1,12 +1,10 @@
-import { readOrchestratorSessions } from "../orchestrator-guard/guard.js";
 import { relayHealth } from "../notification/outbox.js";
 import fs from "node:fs";
 import path from "node:path";
-import { HISTORY_PAGE_SIZE } from "../shared/types.js";
 import type {
   BoardTicket,
   CodexProbeResult,
-  FollowupRecord,
+
   ModelCapability,
   ModelCatalogStatus,
   SuperAgentConfig,
@@ -16,10 +14,15 @@ import type {
 } from "../shared/types.js";
 import type { SuperAgentDatabase } from "../storage/db.js";
 import type { RegistryStore } from "../registry/store.js";
-import type { SlotUsageSnapshot } from "../ticket/concurrency.js";
-import { reportListColumns, type DispatchUpdate, type QueuedFollowupHead, type RunOverview, type TicketService } from "../ticket/service.js";
+
+import type { RunOverview, TicketService } from "../ticket/service.js";
+import { listWorkflows } from "../workflow/store.js";
+import { listCapabilityObservations } from "../worker-codex/capabilities.js";
+import { scopedTicket, type PanelScope } from "./panel-scope.js";
+import { listFrozenChanges } from "../workspace/diff.js";
 import type { CodexWorkerRunner } from "../worker-codex/runner.js";
 import type { GeminiWorkerTracker } from "../worker-gemini/tracker.js";
+import type { DshHealth, DshWorkerRunner } from "../worker-dsh/runner.js";
 import { inspectTicketWorkspace, type TicketWorkspacePreflight } from "../workspace/preflight.js";
 
 export const CONSOLE_RESOURCE_URI = "ui://superagent/console.html";
@@ -37,6 +40,7 @@ export interface SuperAgentAppContext {
   registry: RegistryStore;
   tickets: TicketService;
   codexRunner: CodexWorkerRunner;
+  dshRunner: DshWorkerRunner;
   geminiTracker: GeminiWorkerTracker;
   syncEngineTools: () => void;
   consoleHtmlPath: string;
@@ -44,113 +48,63 @@ export interface SuperAgentAppContext {
 }
 
 export interface DashboardSnapshot {
-  generatedAt: string;
-  sessions?: Array<{ id: string; activatedAt: string; reason: string; bypassReadOnly?: boolean; related: string[] }>;
-  relayMigrationNotice?: boolean;
+  surface: PanelScope["surface"];
+  workflows: ReturnType<typeof listWorkflows>;
+  tickets: (Pick<BoardTicket, "id" | "title" | "status" | "engine" | "profileId"> & { workspaceRoot: string; updatedAt: string; cleanupError: string | null; executionConfirmed: number })[];
   relayHealth: ReturnType<typeof relayHealth>;
-  counts: Record<"active" | "ended" | "archived", number>;
-  history: BoardTicket[];
-  historyHasMore: boolean;
-  pendingCleanup: string[];
+  capabilities: ReturnType<typeof listCapabilityObservations>;
   config: SuperAgentConfig;
   hostConfigFilePath: string;
   codexExecutableManagedByHost: boolean;
   codexProbe: CodexProbeResult;
+  dshHealth: DshHealth;
+  hostModels: string[];
   modelCatalog: ModelCapability[];
+  routingDefaults: ReturnType<RegistryStore["getRoutingDefaults"]>;
   modelCatalogStatus: ModelCatalogStatus;
   profiles: (Omit<WorkerProfile, "codingGuidelines"> & { codingGuidelines?: string })[];
-  slotUsage: SlotUsageSnapshot;
-  tickets: BoardTicket[];
-  queuedFollowups: QueuedFollowupHead[];
-  dispatchUpdates?: DispatchUpdate[];
   selectedTicketDetail: (TicketWorkspacePreflight & {
     ticket: TicketRecord;
-    failedFollowups: FollowupRecord[];
     runs: RunOverview[];
     events: TicketEventRecord[];
   }) | null;
 }
 
-export async function buildDashboardSnapshot(
-  ctx: SuperAgentAppContext,
-  selectedTicketId?: string | null,
-  options?: { settings?: boolean; profileSettings?: boolean; history?: "ended" | "archived"; historyQuery?: string; offset?: number; includeDefaultDetail?: boolean; includeChanges?: boolean; cachedCatalog?: boolean; dispatchIds?: string[] }
-): Promise<DashboardSnapshot> {
-  const includeDefaultDetail = options?.includeDefaultDetail ?? false;
-  const includeChanges = options?.includeChanges ?? true;
-  const modelCatalogStatus = options?.cachedCatalog
-    ? ctx.codexRunner.getModelCatalogStatus()
-    : await ctx.codexRunner.ensureModelCatalog();
-  const config = ctx.registry.getConfig();
-  const profiles = ctx.registry.listProfiles();
-  const modelCatalog = ctx.registry.getModelCatalog();
-  const codexProbe = ctx.codexRunner.getCachedProbe();
-  ctx.tickets.reconcileOrphansIfNeeded();
-  const slotUsage = ctx.tickets.getSlotUsage(config);
+export function buildDashboardSnapshot(ctx: SuperAgentAppContext, scope: PanelScope, options: {
+  selectedTicketId?: string; selectedProfileId?: string; includeChanges?: boolean;
+} = {}): DashboardSnapshot {
+  const conversation = scope.surface === "global" ? undefined : scope.conversationId ?? "";
   const db = ctx.storage.db;
-  const stage = `CASE WHEN status='archived' THEN 'archived' WHEN status='stopped' OR
-    (status='ready' AND (delivery_is_current=1 OR report_uri IS NOT NULL)) THEN 'ended' ELSE 'active' END`;
-  const counts = { active: 0, ended: 0, archived: 0 };
-  for (const row of db.prepare(`SELECT ${stage} AS stage,count(*) AS n FROM tickets GROUP BY stage`).all())
-    counts[row.stage as keyof typeof counts] = Number(row.n);
-  const page = (group: keyof typeof counts, limit: number, offset: number, query = "") => db.prepare(`SELECT id,title,status,engine,
-    profile_id AS profileId, deliverable_kind AS deliverableKind, delivery_is_current AS deliveryIsCurrent,
-    delivered_commit_sha AS deliveredCommitSha,report_uri AS reportUri,execution_confirmed AS executionConfirmed,
-    model_used AS modelUsed,reasoning_effort_used AS reasoningEffortUsed,allow_subagents AS allowSubagents,
-    worktree_cleaned AS worktreeCleaned,worktree_path AS worktreePath, ${reportListColumns} FROM tickets WHERE ${stage}=?
-    ${query ? "AND (instr(unicode_lower(title), ?) > 0 OR instr(lower(id), ?) > 0)" : ""}
-    ORDER BY CASE status WHEN 'needs_input' THEN 0 WHEN 'review_required' THEN 1 WHEN 'failed' THEN 2 WHEN 'running' THEN 3 ELSE 4 END,
-    updated_at DESC,id DESC LIMIT ? OFFSET ?`).all(group, ...(query ? [query, query] : []), limit, offset).map(row => ({
-    ...row,
-    executionConfirmed: Boolean(row.executionConfirmed), deliveryIsCurrent: Boolean(row.deliveryIsCurrent),
-    allowSubagents: Boolean(row.allowSubagents), worktreeCleaned: Boolean(row.worktreeCleaned)
-  })) as BoardTicket[];
-  const tickets = page("active", -1, 0);
-  const history = options?.history
-    ? page(options.history, HISTORY_PAGE_SIZE + 1, options.offset ?? 0, options.historyQuery?.trim().toLowerCase())
-    : [];
-  const historyHasMore = history.length > HISTORY_PAGE_SIZE;
-  if (historyHasMore) history.pop();
-  const sessions = options?.settings ? Object.entries(readOrchestratorSessions(ctx.storage.dataDir).sessions).map(([id, record]) => ({
-    id, ...record, related: db.prepare("SELECT id, workspace_root FROM tickets WHERE origin_conversation=? ORDER BY id").all(id)
-      .map(row => row.id + " · " + row.workspace_root),
-  })) : undefined;
-  const queuedFollowups = ctx.tickets.listQueuedFollowupHeads();
-
+  const tickets = db.prepare(`SELECT id,title,status,engine,execution_confirmed AS executionConfirmed,profile_id AS profileId,workspace_root AS workspaceRoot,
+    updated_at AS updatedAt,cleanup_error AS cleanupError FROM tickets ${conversation !== undefined ? "WHERE origin_conversation=?" : ""}
+    ORDER BY updated_at DESC,id DESC`).all(...(conversation === undefined ? [] : [conversation])) as DashboardSnapshot["tickets"];
   let selectedTicketDetail: DashboardSnapshot["selectedTicketDetail"] = null;
-  const targetId = selectedTicketId ?? (includeDefaultDetail ? tickets[0]?.id ?? null : null);
-  if (targetId) {
-    const ticket = ctx.tickets.getTicket(targetId);
-    if (ticket) {
-      const runs = ctx.tickets.listRunOverviews(ticket.id, 10);
-      const events = ctx.tickets.listEvents(ticket.id, 60);
-      selectedTicketDetail = {
-        ticket: targetId === selectedTicketId ? ticket : { ...ticket, codingGuidelines: null },
-        failedFollowups: ctx.tickets.listFailedFollowups(ticket.id),
-        runs,
-        events,
-        ...inspectTicketWorkspace(ticket, includeChanges),
-      };
+  if (options.selectedTicketId) {
+    const ticket = scopedTicket(ctx, scope, options.selectedTicketId);
+    const state = inspectTicketWorkspace(ticket, options.includeChanges ?? false);
+    if (options.includeChanges && ticket.deliveryIsCurrent && ticket.deliveredCommitSha && ticket.deliveredSnapshotHash) {
+      try {
+        state.changes = listFrozenChanges(ticket.id, ticket.workspaceRoot, ticket.baseCommitSha, ticket.deliveredCommitSha, ticket.deliveredSnapshotHash);
+        state.changesError = null;
+      } catch (error) { state.changesError = (error as Error).message; }
     }
+    selectedTicketDetail = {
+      ...state, ticket, runs: ctx.tickets.listRunOverviews(ticket.id, 50), events: ctx.tickets.listEvents(ticket.id, 1),
+    };
   }
-
   return {
-    pendingCleanup: options?.history === "archived" ? db.prepare("SELECT substr(key,9) AS id FROM kv_settings WHERE key GLOB 'cleanup:*' ORDER BY key").all().map(row => String(row.id)) : [],
-    sessions, counts, history, historyHasMore, relayHealth: relayHealth(ctx.storage),
-    relayMigrationNotice: options?.settings && Boolean(db.prepare("DELETE FROM kv_settings WHERE key='relay_migration_notice' RETURNING key").get()),
-    generatedAt: new Date().toISOString(),
-    config,
-    hostConfigFilePath: ctx.registry.getHostConfigFilePath(),
+    surface: scope.surface,
+    workflows: listWorkflows(ctx.storage, conversation, 1),
+    hostModels: ctx.registry.getHostModels(), routingDefaults: ctx.registry.getRoutingDefaults(),
+    tickets, selectedTicketDetail, relayHealth: relayHealth(ctx.storage, Date.now(), conversation),
+    capabilities: listCapabilityObservations(ctx.storage, undefined, conversation),
+    config: ctx.registry.getConfig(), profiles: ctx.registry.listProfiles().map(profile => {
+      const { codingGuidelines, ...rest } = profile;
+      return options.selectedProfileId === profile.id ? profile : rest;
+    }),
+    codexProbe: ctx.codexRunner.getCachedProbe(), dshHealth: ctx.dshRunner.getHealth(), modelCatalog: ctx.registry.getModelCatalog(),
+    modelCatalogStatus: ctx.codexRunner.getModelCatalogStatus(), hostConfigFilePath: ctx.registry.getHostConfigFilePath(),
     codexExecutableManagedByHost: Boolean(ctx.registry.getHostCodexExecutable()),
-    codexProbe,
-    modelCatalog,
-    modelCatalogStatus,
-    profiles: options?.profileSettings ? profiles : profiles.map(({ codingGuidelines, ...routing }) => routing),
-    slotUsage,
-    tickets,
-    queuedFollowups,
-    ...(options?.dispatchIds?.length ? { dispatchUpdates: ctx.tickets.listDispatchUpdates(options.dispatchIds) } : {}),
-    selectedTicketDetail,
   };
 }
 

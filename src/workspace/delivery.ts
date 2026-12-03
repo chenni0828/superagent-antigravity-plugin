@@ -3,12 +3,18 @@ import path from "node:path";
 import type { DeliveryResult, TicketRecord, WorkspaceApplyResult } from "../shared/types.js";
 import { assertCompleteSnapshot, listTicketChanges } from "./diff.js";
 import {
+  assertIgnoredFilesReclaimable,
   deleteTicketBaselineRef,
   ensureCommitIdentityArgs,
+  findRegisteredWorktree,
+  listRegisteredWorktrees,
+  reclaimOwnedWorktree,
   runGit,
   runGitBuffer,
   sanitizeTicketSlug,
   verifyExistingWorktree,
+  verifyManagedLocation,
+  withRepositoryLock,
   verifyExternalGitWorkspace,
 } from "./worktree.js";
 
@@ -32,6 +38,28 @@ export interface SaveDeliveryOptions {
 
 export type SavedTicketDelivery = Omit<DeliveryResult, "worktreeCleaned" | "workspaceApply">;
 
+export function mainContainsCommit(repo: string, sha: string): boolean {
+  return runGit(repo, ["merge-base", "--is-ancestor", sha, "refs/heads/main"], { allowFailure: true }).exitCode === 0;
+}
+
+export function stageAuditRef(candidate:string) { return "refs/superagent/e/"+candidate; }
+
+export function deleteMergedTicketBranch(repo: string, branch: string, candidate: string, retainedRef = "refs/heads/main"): void {
+  const ref = "refs/heads/" + branch;
+  if (listRegisteredWorktrees(repo).some(entry => entry.branchRef === ref)) {
+    throw new Error("分支仍由其他工作副本使用：" + branch);
+  }
+  const target = runGit(repo, ["rev-parse", "--verify", retainedRef]).stdout.trim();
+  if (runGit(repo, ["merge-base", "--is-ancestor", candidate, target], { allowFailure: true }).exitCode) {
+    throw new Error("交付提交已离开本地 main，分支已保留。");
+  }
+  // Atomically compare both refs. A concurrently moved main must not lose the
+  // only remaining branch that still reaches the reviewed candidate.
+  runGit(repo, ["update-ref", "--no-deref", "--stdin"], {
+    input: Buffer.from("verify " + retainedRef + " " + target + "\ndelete " + ref + " " + candidate + "\n")
+  });
+}
+
 function verifyCommitAndBranchReachable(
   repoRoot: string,
   deliveredBranch: string,
@@ -44,45 +72,19 @@ function verifyCommitAndBranchReachable(
   );
   const verifyRef = runGit(
     repoRoot,
-    ["rev-parse", "--verify", `refs/heads/${deliveredBranch}`],
+    ["rev-parse", "--verify", deliveredBranch === stageAuditRef(deliveredCommitSha) ? deliveredBranch : `refs/heads/${deliveredBranch}`],
     { allowFailure: true }
   );
   if (
     verifyCommit.exitCode !== 0 ||
-    verifyRef.exitCode !== 0 ||
-    verifyRef.stdout.trim() !== deliveredCommitSha
+    ((verifyRef.exitCode !== 0 || verifyRef.stdout.trim() !== deliveredCommitSha) &&
+      !mainContainsCommit(repoRoot, deliveredCommitSha) &&
+      runGit(repoRoot,["rev-parse","--verify",stageAuditRef(deliveredCommitSha)],{allowFailure:true}).stdout.trim() !== deliveredCommitSha)
   ) {
     throw new Error(
       `成果校验失败：保留分支 ${deliveredBranch} 未指向交付提交 ${deliveredCommitSha}。`
     );
   }
-}
-
-function resolvePreservedBranchForExternal(
-  repoRoot: string,
-  ticketId: string,
-  deliveredCommitSha: string,
-  preferredBranch?: string | null
-): string {
-  const baseName = preferredBranch?.trim() || `superagent/${sanitizeTicketSlug(ticketId)}`;
-  const check = runGit(
-    repoRoot,
-    ["rev-parse", "--verify", `refs/heads/${baseName}`],
-    { allowFailure: true }
-  );
-  if (check.exitCode !== 0 || check.stdout.trim() === deliveredCommitSha) {
-    return baseName;
-  }
-  // Never rewind an existing branch; check if new commit fast-forwards it.
-  const isAncestor = runGit(
-    repoRoot,
-    ["merge-base", "--is-ancestor", check.stdout.trim(), deliveredCommitSha],
-    { allowFailure: true }
-  ).exitCode === 0;
-  if (isAncestor) {
-    return baseName;
-  }
-  return `${baseName}-${deliveredCommitSha.slice(0, 8)}`;
 }
 
 function readPatch(repoRoot: string, from: string, to: string): Buffer {
@@ -126,10 +128,57 @@ function verifiedSavedHash(
 }
 
 export function savedWorkspaceDrift(repo: string, worktree: string, branch: string | null, delivered: string, sha: string): boolean {
-  const tip = runGit(repo, ["rev-parse", "--verify", "refs/heads/" + delivered], { allowFailure: true });
+  const tip = runGit(repo, ["rev-parse", "--verify", delivered === stageAuditRef(sha) ? delivered : "refs/heads/" + delivered], { allowFailure: true });
   return tip.stdout.trim() !== sha || runGit(worktree, ["rev-parse", "HEAD"]).stdout.trim() !== sha ||
     runGit(worktree, ["branch", "--show-current"]).stdout.trim() !== (branch ?? "") ||
     !!runGit(worktree, ["--no-optional-locks", "status", "--porcelain=v1", "-z", "-uall", "--ignore-submodules=none"]).stdout;
+}
+
+function commitWorkspace(worktree: string, id: string, title: string): string {
+  runGit(worktree, ["add", "-A"]);
+  const staged = runGit(worktree, ["diff", "--cached", "--quiet"], { allowFailure: true });
+  if (staged.exitCode === 1) {
+    const message = "superagent(" + id + "): " + title.replace(/[\r\n]+/g, " ").slice(0, 120);
+    runGit(worktree, [...ensureCommitIdentityArgs(worktree), "commit", "-m", message]);
+  } else if (staged.exitCode !== 0) throw new Error(staged.stderr);
+  return runGit(worktree, ["rev-parse", "HEAD"]).stdout.trim();
+}
+
+function verifyHostDeliveryWorkspace(repo: string, worktree: string, base: string, branch: string | null): void {
+  const known = verifyExternalGitWorkspace(repo, worktree, base);
+  if (!known.isRegisteredWorktree || !branch || known.branchName !== branch || branch === "main" || branch.startsWith("superagent/")) {
+    throw new Error("Gemini 实施工单需要已登记的宿主专属分支副本。");
+  }
+}
+
+export function freezeTicketCandidate(ticket: TicketRecord, allowBlockedForValidation = false): { candidateSha: string; snapshotHash: string } {
+  const { worktreePath, branchName, baseCommitSha } = ticket;
+  if (ticket.deliverableKind !== "changes" || ticket.activeRunId ||
+      !(["review_required", "ready"].includes(ticket.status) || allowBlockedForValidation && ticket.status === "blocked") || !worktreePath) {
+    throw new Error("仅能冻结已完成实施轮次的托管代码工单。");
+  }
+  const external = ticket.engine === "gemini_subagent";
+  if (external) {
+    if (!ticket.geminiSubagentId || ticket.geminiWorkspaceMode !== "branch") throw new Error("Gemini 实施工单需要登记专属分支副本和真实子会话。");
+    verifyHostDeliveryWorkspace(ticket.workspaceRoot, worktreePath, baseCommitSha, branchName);
+  } else {
+    if (!branchName) throw new Error("托管实施副本缺少分支。");
+    verifyManagedLocation(ticket.workspaceRoot, ticket.id, worktreePath, branchName);
+    verifyExistingWorktree(ticket.workspaceRoot, worktreePath, branchName);
+  }
+  const before = listTicketChanges(ticket.id, worktreePath, baseCommitSha);
+  assertCompleteSnapshot(before);
+  const candidateSha = commitWorkspace(worktreePath, ticket.id, ticket.title);
+  if (runGit(worktreePath, ["--no-optional-locks","status","--porcelain=v1","-z","-uall","--ignore-submodules=none"]).stdout ||
+      runGit(worktreePath, ["rev-parse","HEAD"]).stdout.trim() !== candidateSha) {
+    throw new Error("冻结期间出现新的改动，请核对后重新冻结候选提交。");
+  }
+  if (external) {
+    runGit(ticket.workspaceRoot,["update-ref",stageAuditRef(candidateSha),candidateSha]);
+  }
+  const frozen = listTicketChanges(ticket.id, worktreePath, baseCommitSha);
+  assertCompleteSnapshot(frozen);
+  return { candidateSha, snapshotHash: frozen.snapshotHash };
 }
 
 export function saveTicketDelivery(opts: SaveDeliveryOptions): SavedTicketDelivery {
@@ -138,12 +187,9 @@ export function saveTicketDelivery(opts: SaveDeliveryOptions): SavedTicketDelive
     opts.branchName?.trim() || `superagent/${sanitizeTicketSlug(opts.ticketId)}`;
 
   if (workspaceKind === "external_workspace") {
-    verifyExternalGitWorkspace(
-      opts.repoRoot,
-      opts.worktreePath,
-      opts.baseCommitSha
-    );
+    verifyHostDeliveryWorkspace(opts.repoRoot, opts.worktreePath, opts.baseCommitSha, opts.branchName);
   } else {
+    verifyManagedLocation(opts.repoRoot, opts.ticketId, opts.worktreePath, expectedManagedBranch);
     verifyExistingWorktree(opts.repoRoot, opts.worktreePath, expectedManagedBranch);
   }
 
@@ -180,46 +226,14 @@ export function saveTicketDelivery(opts: SaveDeliveryOptions): SavedTicketDelive
     }
   }
 
-  // Stage everything including untracked files so no new file is ever lost.
-  runGit(opts.worktreePath, ["add", "-A"]);
-
-  const hasStagedDiff =
-    runGit(opts.worktreePath, ["diff", "--cached", "--quiet"], {
-      allowFailure: true,
-    }).exitCode !== 0;
-
-  if (hasStagedDiff) {
-    const idArgs = ensureCommitIdentityArgs(opts.worktreePath);
-    const commitMsg = `superagent(${opts.ticketId}): ${opts.ticketTitle.replace(/[\r\n]+/g, " ").slice(0, 120)}`;
-    runGit(opts.worktreePath, [...idArgs, "commit", "-m", commitMsg]);
-  }
-
-  const deliveredCommitSha = runGit(opts.worktreePath, [
-    "rev-parse",
-    "HEAD",
-  ]).stdout.trim();
+  const deliveredCommitSha = commitWorkspace(opts.worktreePath, opts.ticketId, opts.ticketTitle);
 
   let deliveredBranch: string;
   if (workspaceKind === "external_workspace") {
-    // Fetch commit safely into main repo so reviewed output survives even if host kills subagent workspace.
-    const commitInMain =
-      runGit(opts.repoRoot, ["cat-file", "-e", `${deliveredCommitSha}^{commit}`], {
-        allowFailure: true,
-      }).exitCode === 0;
-    if (!commitInMain) {
-      runGit(opts.repoRoot, ["fetch", opts.worktreePath, deliveredCommitSha]);
-    }
-    deliveredBranch = resolvePreservedBranchForExternal(
-      opts.repoRoot,
-      opts.ticketId,
-      deliveredCommitSha,
-      opts.alreadyDeliveredBranch
-    );
-    runGit(opts.repoRoot, [
-      "update-ref",
-      `refs/heads/${deliveredBranch}`,
-      deliveredCommitSha,
-    ]);
+    // The host owns the Gemini checkout and branch. Anchor the immutable object
+    // in the target repository without moving or claiming any host/user branch.
+    deliveredBranch = stageAuditRef(deliveredCommitSha);
+    runGit(opts.repoRoot, ["update-ref", deliveredBranch, deliveredCommitSha]);
   } else {
     const currentBranch = runGit(opts.worktreePath, [
       "rev-parse",
@@ -249,42 +263,93 @@ export function loadSavedTicketDelivery(ticket: TicketRecord, patchesDir: string
   }, deliveredBranch, deliveredCommitSha, verifiedSavedHash(ticket, expectedSnapshotHash));
 }
 
+export function saveDetachedHostEvidence(ticket:TicketRecord,sha:string,snapshot:string,patchesDir:string) {
+  if(ticket.engine!=="gemini_subagent" || !ticket.geminiSubagentId || ticket.geminiWorkspaceMode!=="branch" ||
+     ticket.approvedSnapshotHash!==snapshot ||
+     runGit(ticket.workspaceRoot,["rev-parse","--verify",stageAuditRef(sha)],{allowFailure:true}).stdout.trim()!==sha)
+    throw new Error("宿主副本缺失且没有本轮已审候选凭证。");
+  return saveVerifiedPatch({repoRoot:ticket.workspaceRoot,ticketId:ticket.id,baseCommitSha:ticket.baseCommitSha,patchesDir},
+    stageAuditRef(sha),sha,snapshot);
+}
+
 export function applySavedTicketDelivery(ticket: TicketRecord, saved: SavedTicketDelivery): WorkspaceApplyResult {
-  const { workspaceRoot, appliedCommitSha, baseCommitSha } = ticket;
-  const { deliveredBranch, deliveredCommitSha } = saved;
-  verifyCommitAndBranchReachable(workspaceRoot, deliveredBranch, deliveredCommitSha);
-  if (appliedCommitSha === deliveredCommitSha) return { status: "already_applied" };
-  const from = appliedCommitSha ?? baseCommitSha;
-  if (runGit(workspaceRoot, ["merge-base", "--is-ancestor", from, deliveredCommitSha],
-    { allowFailure: true }).exitCode !== 0) {
-    return { status: "conflict", reason: `交付提交无法追溯至回写起点 ${from}，已保留成果分支。` };
+  verifyCommitAndBranchReachable(ticket.workspaceRoot,saved.deliveredBranch,saved.deliveredCommitSha);
+  return mergeReviewedCommitIntoMain(ticket.workspaceRoot,ticket.baseCommitSha,saved.deliveredCommitSha,ticket.id);
+}
+
+export function mergeReviewedCommitIntoMain(workspaceRoot:string,baseCommitSha:string,deliveredCommitSha:string,label:string):WorkspaceApplyResult {
+  return withRepositoryLock(workspaceRoot,"main",()=>mergeIntoLocalMain(workspaceRoot,baseCommitSha,deliveredCommitSha,label));
+}
+
+function mergeIntoLocalMain(workspaceRoot:string,baseCommitSha:string,deliveredCommitSha:string,label:string):WorkspaceApplyResult {
+  const target = "refs/heads/main";
+  const ref = runGit(workspaceRoot, ["rev-parse", "--verify", target], { allowFailure: true });
+  if (ref.exitCode) return { status: "conflict", reason: "缺少本地 main 分支。" };
+  const beforeSha = ref.stdout.trim();
+  // Covers a host shutdown between Git's successful ref update and the SQLite commit.
+  if (mainContainsCommit(workspaceRoot, deliveredCommitSha)) {
+    return { status: "already_applied", beforeSha: baseCommitSha, afterSha: deliveredCommitSha };
   }
-  const patch = readPatch(workspaceRoot, from, deliveredCommitSha);
-  if (!patch.length) return { status: "empty" };
-  for (const flags of [["--check"], []]) {
-    const result = runGitBuffer(workspaceRoot, ["apply", "--whitespace=nowarn", ...flags, "-"],
-      { input: patch, allowFailure: true });
-    if (result.exitCode !== 0) {
-      return { status: "conflict", reason: `主工作区无法应用补丁，已保留成果分支和补丁。\n${result.stderr.trim()}` };
+  if (beforeSha !== baseCommitSha) {
+    return { status: "conflict", reason: "本地 main 已改变，请在隔离副本整合最新基线、验证并重新审查。", beforeSha };
+  }
+  if (runGit(workspaceRoot, ["merge-base", "--is-ancestor", beforeSha, deliveredCommitSha], { allowFailure: true }).exitCode) {
+    return { status: "conflict", reason: "候选提交未基于本地 main 的已审核基线。", beforeSha };
+  }
+  const checkout = listRegisteredWorktrees(workspaceRoot).find(entry => entry.branchRef === target);
+  if (checkout) {
+    if (runGit(checkout.worktreePath, ["symbolic-ref", "-q", "HEAD"], { allowFailure: true }).stdout.trim() !== target) {
+      return { status: "conflict", beforeSha, reason: "main 的工作副本登记已变化。" };
+    }
+    const metadata = runGit(checkout.worktreePath, ["rev-parse", "--absolute-git-dir"]).stdout.trim();
+    if (["MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-merge", "rebase-apply", "sequencer"].some(name => fs.existsSync(path.join(metadata, name)))) {
+      return { status: "conflict", beforeSha, reason: "main 工作副本有尚未结束的 Git 操作。" };
+    }
+    const dirty = runGit(checkout.worktreePath, ["--no-optional-locks", "status", "--porcelain=v1", "-z", "--no-renames", "-uall"]).stdout;
+    const changed = new Set(runGit(workspaceRoot, ["diff", "--no-renames", "--name-only", "-z", beforeSha, deliveredCommitSha]).stdout.split("\0"));
+    const overlaps = dirty.split("\0").filter(Boolean).map(row => row.slice(3)).filter(file => changed.has(file));
+    if (overlaps.length) {
+      return { status: "conflict", beforeSha, reason: "本地未提交改动与交付重叠，请在原对话核对文件：" + overlaps.slice(0, 20).join("、") };
     }
   }
-  return { status: "applied" };
+  // Git's own worktree/index conflict checks preserve unrelated staged, unstaged and ignored files.
+  const result = checkout
+    ? runGit(checkout.worktreePath, ["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", "--no-edit", deliveredCommitSha], { allowFailure: true })
+    : runGit(workspaceRoot, ["update-ref", "-m", "SuperAgent " + label, target, deliveredCommitSha, beforeSha], { allowFailure: true });
+  if (result.exitCode || !mainContainsCommit(workspaceRoot, deliveredCommitSha)) {
+    return { status: "conflict", beforeSha, reason: "本地 main 合并受阻：" + result.stderr };
+  }
+  return { status: "applied", beforeSha, afterSha: deliveredCommitSha };
 }
 
 type CleanupTicket = Pick<TicketRecord, "id" | "engine" | "workspaceRoot" | "worktreePath" | "baselineMode" |
   "baseCommitSha" | "branchName" | "deliveredBranch" | "deliveredCommitSha">;
 
-export function cleanupSavedTicketDelivery(ticket: CleanupTicket): boolean {
+export function cleanupSavedTicketDelivery(ticket: CleanupTicket, retainedRef = "refs/heads/main", keepBranch = false): boolean {
   if (ticket.engine === "gemini_subagent") return false;
   const { workspaceRoot, worktreePath, branchName, deliveredBranch, deliveredCommitSha } = ticket;
   if (!worktreePath || !branchName || !deliveredBranch || !deliveredCommitSha) {
     throw new Error("工单缺少工作副本或交付记录。");
   }
-  verifyExistingWorktree(workspaceRoot, worktreePath, branchName);
-  verifyCommitAndBranchReachable(workspaceRoot, deliveredBranch, deliveredCommitSha);
-  const ignored = runGit(worktreePath, ["ls-files", "--others", "--ignored", "--exclude-standard", "-z"]).stdout;
-  if (ignored || savedWorkspaceDrift(workspaceRoot, worktreePath, branchName, deliveredBranch, deliveredCommitSha)) throw new Error("工作副本在保存成果后发生变化，已中止清理。");
-  runGit(workspaceRoot, ["worktree", "remove", "--", worktreePath]);
+  verifyManagedLocation(workspaceRoot, ticket.id, worktreePath, branchName);
+  if (branchName !== deliveredBranch || runGit(workspaceRoot,["merge-base","--is-ancestor",deliveredCommitSha,retainedRef],{allowFailure:true}).exitCode !== 0) {
+    throw new Error("本地 main 尚未包含指定交付提交，已保留工作副本与分支。");
+  }
+  const entry = findRegisteredWorktree(workspaceRoot, worktreePath);
+  const tip = runGit(workspaceRoot, ["rev-parse", "--verify", "--quiet", "refs/heads/" + branchName], { allowFailure: true });
+  if (tip.exitCode === 0 && tip.stdout.trim() !== deliveredCommitSha) throw new Error("交付分支顶端已改变。");
+  if (entry && (entry.locked || entry.head !== deliveredCommitSha || entry.branchRef !== "refs/heads/" + branchName)) {
+    throw new Error("工作副本已锁定或 Git 登记已变化。");
+  }
+  if (fs.lstatSync(worktreePath, { throwIfNoEntry: false })) {
+    verifyExistingWorktree(workspaceRoot, worktreePath, branchName);
+    if (savedWorkspaceDrift(workspaceRoot, worktreePath, branchName, deliveredBranch, deliveredCommitSha)) {
+      throw new Error("保存成果后工作副本又有改动。");
+    }
+    assertIgnoredFilesReclaimable(worktreePath);
+  }
+  reclaimOwnedWorktree(workspaceRoot, ticket.id, worktreePath, branchName, deliveredCommitSha);
+  if (tip.exitCode === 0 && !keepBranch) deleteMergedTicketBranch(workspaceRoot, branchName, deliveredCommitSha,retainedRef);
   if (ticket.baselineMode === "working_tree") deleteTicketBaselineRef(workspaceRoot, ticket.id, ticket.baseCommitSha);
   return true;
 }

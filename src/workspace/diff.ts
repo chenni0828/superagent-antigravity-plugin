@@ -333,9 +333,6 @@ export function getTicketFileDiff(
     throw new Error(`文件不在当前工单变更列表中: ${normalizedPath}`);
   }
 
-  const safeOffset = Math.max(0, Math.floor(offsetLines));
-  const safeLimit = Math.max(1, Math.min(MAX_PAGE_LINES, Math.floor(limitLines)));
-
   let fullDiffText = "";
   if (entry.snapshotError) fullDiffText = entry.snapshotError;
   else if (entry.untracked) {
@@ -399,13 +396,55 @@ export function getTicketFileDiff(
     }
   }
 
+  return paginateFileDiff(ticketId, entry.path, entry.status, snapshot.snapshotHash, fullDiffText, offsetLines, limitLines, offsetChars);
+}
+
+export function listFrozenChanges(ticketId: string, repo: string, baseSha: string, candidateSha: string, snapshotHash: string): TicketChangesSnapshot {
+  const raw = runGit(repo, ["diff", "--raw", "--no-renames", "--no-abbrev", "-z", baseSha, candidateSha, "--"]).stdout.split("\0");
+  const blobs: string[] = [];
+  const files: FileChangeEntry[] = [];
+  for (let i = 0; raw[i]; i += 2) {
+    const [, newMode, , newId, code] = raw[i]!.split(" ");
+    const name = raw[i + 1]!;
+    const absolutePath = resolveInsideWorktree(repo, name);
+    const status = code === "D" ? "deleted" : code === "A" ? "added" : "modified";
+    blobs.push(status === "deleted" || newMode === "160000" ? "" : newId!);
+    files.push({ path: name, absolutePath, fileUri: "", status, staged: false, unstaged: false, untracked: false, committedSinceBase: true, sizeBytes: 0 });
+  }
+  const existing = blobs.filter(Boolean);
+  if (existing.length) {
+    const sizes = runGit(repo, ["cat-file", "--batch-check=%(objectsize)"], {
+      input: Buffer.from(existing.join("\n") + "\n")
+    }).stdout.trim().split(/\r?\n/);
+    let pos = 0;
+    blobs.forEach((id, index) => { if (id) files[index]!.sizeBytes = Number(sizes[pos++]); });
+  }
+  return { ticketId, worktreePath: repo, baseCommitSha: baseSha, headCommitSha: candidateSha, snapshotHash,
+    totalFiles: files.length, files, statSummary: runGit(repo, ["diff", "--stat", baseSha, candidateSha, "--"]).stdout.trim() };
+}
+
+export function getFrozenFileDiff(ticketId: string, repo: string, baseSha: string, candidateSha: string, snapshotHash: string,
+  filePath: string, offsetLines = 0, limitLines = 200, offsetChars = 0): FileDiffPage {
+  const name = normalizeRelPath(filePath);
+  resolveInsideWorktree(repo, name);
+  const flags = ["--no-renames", "--no-ext-diff", "--no-textconv", "--no-color"];
+  const code = runGit(repo, ["--literal-pathspecs", "diff", ...flags, "--name-status", "-z", baseSha, candidateSha, "--", name]).stdout.split("\0");
+  if (code.length !== 3 || code[1] !== name) throw new Error("文件不在冻结候选变更列表中：" + name);
+  const content = runGit(repo, ["--literal-pathspecs", "diff", ...flags, "--binary", "--full-index", baseSha, candidateSha, "--", name],
+    { maxBuffer: Infinity }).stdout.replace(/\n$/, "");
+  return paginateFileDiff(ticketId, name, code[0] === "D" ? "deleted" : code[0] === "A" ? "added" : "modified",
+    snapshotHash, content, offsetLines, limitLines, offsetChars);
+}
+
+function paginateFileDiff(ticketId: string, filePath: string, status: FileChangeEntry["status"], snapshotHash: string,
+  fullDiffText: string, offsetLines: number, limitLines: number, offsetChars: number): FileDiffPage {
+  const safeOffset = Math.max(0, Math.floor(offsetLines));
+  const safeLimit = Math.max(1, Math.min(MAX_PAGE_LINES, Math.floor(limitLines)));
   const allLines = fullDiffText ? fullDiffText.split("\n") : [];
   const totalLines = allLines.length;
   const page = {
     ticketId,
-    filePath: entry.path,
-    snapshotHash: snapshot.snapshotHash,
-    status: entry.status,
+    filePath, snapshotHash, status,
     offsetLines: safeOffset,
     offsetChars,
     limitLines: safeLimit,

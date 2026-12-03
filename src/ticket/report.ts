@@ -6,7 +6,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import type { SuperAgentAppContext } from "../mcp-server/context.js";
 import type { TicketRecord } from "../shared/types.js";
 import { inspectTicketWorkspace } from "../workspace/preflight.js";
-import { removeOwnedBranch, verifyManagedLocation, deleteTicketBaselineRef, findRegisteredWorktree, runGit, verifyReportWorktree } from "../workspace/worktree.js";
+import { assertIgnoredFilesReclaimable, reclaimOwnedWorktree, removeOwnedBranch, verifyManagedLocation, deleteTicketBaselineRef, findRegisteredWorktree, runGit, verifyReportWorktree, withRepositoryLock } from "../workspace/worktree.js";
 
 const markdown = new MarkdownIt();
 const reportReferences = new RegExp([
@@ -99,18 +99,23 @@ export function readReport(ctx: Pick<SuperAgentAppContext, "storage" | "tickets"
   }, "DEFERRED");
 }
 
-function assertReportArtifact(file: string): void {
+function assertReportArtifact(file: string, expected: string): void {
   if (!fs.existsSync(file) || fs.realpathSync(file) !== file || !fs.statSync(file).isFile() ||
-      !fs.readFileSync(file, "utf8").trim()) throw new Error("请先在原对话生成指定文件名的非空 Markdown Artifact。");
+      !expected.trim()) throw new Error("请先在原对话生成指定文件名的非空 Markdown Artifact。");
+  const normalize = (text: string) => text.replace(/^\uFEFF/, "").replaceAll("\r\n", "\n").replace(/\n$/, "");
+  if (normalize(fs.readFileSync(file, "utf8")) !== normalize(expected)) {
+    throw new Error("原对话 Artifact 与该工单本轮的完整报告不一致。");
+  }
 }
 
 function assertReportWorktreeRemovable(worktreePath: string, baseCommitSha: string): void {
   const head = runGit(worktreePath, ["rev-parse", "HEAD"]).stdout.trim();
-  const status = runGit(worktreePath, ["status", "--porcelain", "--untracked-files=all", "--ignored=matching"]).stdout;
+  const status = runGit(worktreePath, ["status", "--porcelain", "--untracked-files=all"]).stdout;
   if (head !== baseCommitSha || status) throw new Error("审查工作区存在改动，请核查；工作区已保留。");
+  assertIgnoredFilesReclaimable(worktreePath);
 }
 
-function removeReportWorktree(ticket: TicketRecord): void {
+export function removeReportWorktree(ticket: TicketRecord): void {
   const { id, workspaceRoot, worktreePath, branchName, baseCommitSha } = ticket;
   if (!worktreePath) throw new Error("缺少托管工单的工作副本记录。");
   verifyManagedLocation(workspaceRoot, id, worktreePath, branchName);
@@ -119,12 +124,10 @@ function removeReportWorktree(ticket: TicketRecord): void {
   if (entry) {
     verifyReportWorktree(workspaceRoot, id, worktreePath, branchName, baseCommitSha);
     assertReportWorktreeRemovable(worktreePath, baseCommitSha);
-  } else if (staleRegistration && (branchName ? staleRegistration.branchRef !== "refs/heads/" + branchName : !staleRegistration.detached || staleRegistration.head !== baseCommitSha)) {
+  } else if (staleRegistration && (staleRegistration.head !== baseCommitSha || (branchName ? staleRegistration.branchRef !== "refs/heads/" + branchName : !staleRegistration.detached))) {
     throw new Error("残留的 worktree 登记与报告分支不符");
   }
-  if (entry || staleRegistration) {
-    runGit(workspaceRoot, ["worktree", "remove", "--", worktreePath]);
-  }
+  reclaimOwnedWorktree(workspaceRoot, id, worktreePath, branchName, baseCommitSha);
   // A previous attempt may already have removed the worktree or its branch.
   const tip = branchName && runGit(workspaceRoot, ["branch", "--list", "--format=%(objectname)", "--", branchName]).stdout.trim();
   if (branchName && tip) {
@@ -144,21 +147,22 @@ export function publishReport(
   const published = ctx.storage.withTransaction(() => {
     const current = ctx.tickets.getTicketOrThrow(ticketId);
     if (current.deliverableKind !== "report") throw new Error("该工单需要按代码改动交付。");
+    const run = ctx.tickets.listRunOverviews(current.id, 1)[0];
+    const complete = run && ctx.tickets.getRun(run.runId);
+    const source = complete?.summary && normalizeReportReferences(complete.summary, current.workspaceRoot, complete.worktreePath);
+    if (!source || source.referenceIssues?.length) throw new Error("本轮报告正文缺失或含无法映射的路径，须修订后再交付。");
     if (current.status === "archived" && current.reportUri) {
       if (reportRunId !== undefined && path.basename(fileURLToPath(current.reportUri)) !== `${current.id}-${reportRunId}.md`) {
         throw new Error("指定轮次与已交付报告的轮次不符。");
       }
-      if (cleanupWorktree && current.engine === "codex_cli" && !current.worktreeCleaned) {
-        assertReportArtifact(fileURLToPath(current.reportUri));
-      }
+      assertReportArtifact(fileURLToPath(current.reportUri), source.report);
       return current;
     }
-    const run = ctx.tickets.listRunOverviews(current.id, 1)[0];
     if (current.status !== "ready" || run?.status !== "completed" || run.outcome !== "ready" ||
         !current.latestSummary?.trim() || reportRunId !== run.runId) {
       throw new Error("请先生成本轮报告 Artifact，再用对应的 reportRunId 确认交付。");
     }
-    if (current.engine === "codex_cli" && current.worktreePath) {
+    if (current.engine !== "gemini_subagent" && current.worktreePath) {
       verifyReportWorktree(current.workspaceRoot, current.id, current.worktreePath, current.branchName, current.baseCommitSha);
     }
     const { reportBlockedReason } = inspectTicketWorkspace(current);
@@ -167,26 +171,33 @@ export function publishReport(
     if (typeof origin?.artifact_directory !== "string") throw new Error("缺少原对话的宿主记录，请检查 Antigravity 派发 Hook。");
     const directory = fs.realpathSync(origin.artifact_directory);
     const file = path.join(directory, `${current.id}-${run.runId}.md`);
-    assertReportArtifact(file);
+    assertReportArtifact(file, source.report);
     withdrawNotifications(ctx.storage, current.id);
     const conclusion = reportSummary ?? current.latestSummary;
     const now = new Date().toISOString();
     ctx.storage.db.prepare("UPDATE tickets SET status = 'archived', report_uri = ?, latest_summary = ?, updated_at = ? WHERE id = ?")
       .run(pathToFileURL(file).href, conclusion, now, current.id);
-    ctx.storage.db.prepare("UPDATE ticket_runs SET summary = ? WHERE run_id = ?").run(conclusion, run.runId);
     ctx.tickets.appendEvent(current.id, run.runId, "info", "report_delivered", "审查报告已交付到原对话 Artifact");
     return ctx.tickets.getTicketOrThrow(current.id);
   });
-  if (!cleanupWorktree || published.engine !== "codex_cli" || published.worktreeCleaned) return published;
+  if (!cleanupWorktree || published.engine === "gemini_subagent" || published.worktreeCleaned) return published;
 
   // Commit publication first, so cleanup can be retried by ticket ID after a failure.
-  return ctx.storage.withTransaction(() => {
-    const current = ctx.tickets.getTicketOrThrow(ticketId);
-    if (!current.worktreeCleaned) {
+  try {
+    withRepositoryLock(published.workspaceRoot, "cleanup", () => {
+      const current = ctx.tickets.getTicketOrThrow(ticketId);
+      if (current.worktreeCleaned) return;
       removeReportWorktree(current);
-      ctx.storage.db.prepare("UPDATE tickets SET worktree_cleaned = 1, updated_at = ? WHERE id = ?")
+      ctx.storage.db.prepare("UPDATE tickets SET worktree_cleaned=1,cleanup_error=NULL,updated_at=? WHERE id=?")
         .run(new Date().toISOString(), ticketId);
-    }
-    return ctx.tickets.getTicketOrThrow(ticketId);
-  });
+    });
+  } catch (error) {
+    const reason = (error as Error).message;
+    ctx.storage.withTransaction(() => {
+      const row = ctx.storage.db.prepare("UPDATE tickets SET cleanup_error=?,updated_at=? WHERE id=? AND worktree_cleaned=0 AND cleanup_error IS NOT ?")
+        .run(reason, new Date().toISOString(), ticketId, reason);
+      if (row.changes) ctx.tickets.appendEvent(ticketId, null, "warn", "cleanup_pending", reason);
+    });
+  }
+  return ctx.tickets.getTicketOrThrow(ticketId);
 }

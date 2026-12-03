@@ -1,7 +1,8 @@
 import { withdrawNotifications } from "../notification/outbox.js";
 import fs from "node:fs";
 import path from "node:path";
-import { CODEX_SPEEDS } from "../shared/types.js";
+import type { RoutingDefaults } from "../workflow/types.js";
+import { CODEX_SPEEDS, GEMINI_MODEL_TIERS, WORKER_ENGINES } from "../shared/types.js";
 import type {
   GeminiWorkspaceMode,
   ModelCapability,
@@ -10,7 +11,6 @@ import type {
   WorkerProfile,
 } from "../shared/types.js";
 import type { SuperAgentDatabase } from "../storage/db.js";
-import { writeGuardConfig } from "../orchestrator-guard/guard.js";
 import {
   ALL_REASONING_EFFORTS,
   DEFAULT_CONFIG,
@@ -21,13 +21,8 @@ import {
 
 const KEY_CONFIG = "superagent_config";
 const KEY_PROFILES = "worker_profiles";
+const KEY_HARNESS_DEFAULTS = "harness_defaults_v2";
 const KEY_LAST_AUTO_EXECUTABLE = "codex_catalog_last_auto_executable";
-const LEGACY_CODEX_ROUTING_HINT = "擅长后端逻辑、工程实现、重构与复杂问题定位。推理档位与子代理委派独立控制：需并行拆分时开启 allowSubagents 并在派单说明中明确可并行子任务。默认开启防防御性约束，主调度审核时除核查需求与验证外，须重点清理冗余防御性代码及 UI 中复述标题/状态的无用小字描述。";
-const OLD_ROUTING_HINTS: Record<string, string[]> = {
-  "codex-core": [LEGACY_CODEX_ROUTING_HINT, "擅长后端逻辑、工程实现、重构与复杂问题定位。允许此 Worker 使用子代理时，Ultra 在工具可用时主动委派，其他档位可按明确指令委派。需要并行时在派单说明中明确子任务边界。默认开启防防御性约束，主调度审核时除核查需求与验证外，须重点清理冗余防御性代码及 UI 中复述标题/状态的无用小字描述。"],
-  "gemini-frontend": ["擅长前端页面、组件交互、视觉审美、CSS 响应式布局与动效实现。仅限当前 Antigravity 打开的工作区，通过隔离专属子代理（define_subagent + share/branch）执行。"],
-};
-
 interface CachedModelCatalog {
   models: ModelCapability[];
   updatedAt: string;
@@ -91,7 +86,7 @@ export function validateControlledExecutablePath(
 
 export function storedConfig(storage: SuperAgentDatabase): SuperAgentConfig {
   const row = storage.db.prepare("SELECT value_json FROM kv_settings WHERE key = ?").get(KEY_CONFIG);
-  return { ...DEFAULT_CONFIG, ...(row && JSON.parse(String(row.value_json))) };
+  return { ...DEFAULT_CONFIG, ...(row && JSON.parse(String(row.value_json))), orchestratorReadOnly: true };
 }
 
 function normalizeProfile(profile: WorkerProfile & { modelTier?: unknown }): WorkerProfile {
@@ -99,8 +94,7 @@ function normalizeProfile(profile: WorkerProfile & { modelTier?: unknown }): Wor
   const defaults = DEFAULT_PROFILES.find((item) => item.id === profile.id);
   const { strictAntiDefensive, modelTier: _oldTier, ...current } = profile;
   const merged = { ...defaults, ...current };
-  const engine: WorkerEngine =
-    merged.engine === "gemini_subagent" ? "gemini_subagent" : "codex_cli";
+  const engine = WORKER_ENGINES.includes(merged.engine) ? merged.engine : "codex_cli";
   const base: WorkerProfile = {
     ...merged,
     engine,
@@ -110,16 +104,13 @@ function normalizeProfile(profile: WorkerProfile & { modelTier?: unknown }): Wor
         ? (ALL_REASONING_EFFORTS.find((effort) => effort === merged.reasoningEffort) ?? null)
         : null,
     codingGuidelines: profile.codingGuidelines ?? legacyGuidelines(strictAntiDefensive ?? engine === "codex_cli"),
-    routingHint: defaults?.engine === engine && OLD_ROUTING_HINTS[profile.id]?.includes(merged.routingHint)
-      ? defaults.routingHint : merged.routingHint,
+    routingHint: merged.routingHint,
     enabled: Boolean(merged.enabled),
+    allowSubagents: false, requireReview: true,
   };
   if (engine === "gemini_subagent") {
-    base.allowSubagents = false;
-    base.workspaceMode =
-      merged.workspaceMode === "branch" || merged.workspaceMode === "share"
-        ? merged.workspaceMode
-        : "share";
+    base.workspaceMode = merged.writable || merged.workspaceMode === "branch" ? "branch" : "share";
+    base.model = base.model.trim();
   }
   return base;
 }
@@ -154,12 +145,14 @@ export class RegistryStore {
         this.writeKv(KEY_PROFILES, DEFAULT_PROFILES, now);
       } else {
         const migrated = existingProfiles.map(normalizeProfile);
+        if (!this.readKv<boolean>(KEY_HARNESS_DEFAULTS)) {
+          for (const profile of DEFAULT_PROFILES.filter(item => item.id === "dsh-research" || item.id === "gemini-frontend")) {
+            if (!migrated.some(item => item.id === profile.id)) migrated.push(profile);
+          }
+        }
         if (JSON.stringify(existingProfiles) !== JSON.stringify(migrated)) this.writeKv(KEY_PROFILES, migrated, now);
       }
-    });
-    const cfg = this.getConfig();
-    writeGuardConfig(this.storage.dataDir, {
-      orchestratorReadOnly: cfg.orchestratorReadOnly,
+      if (!this.readKv<boolean>(KEY_HARNESS_DEFAULTS)) this.writeKv(KEY_HARNESS_DEFAULTS, true, now);
     });
   }
 
@@ -188,9 +181,17 @@ export class RegistryStore {
   }
 
   public getHostCodexExecutable(): string {
+    return this.readHostExecutable("codexExecutable");
+  }
+
+  public getHostDshExecutable(): string {
+    return this.readHostExecutable("dshExecutable");
+  }
+
+  private readHostExecutable(key: "codexExecutable" | "dshExecutable"): string {
     try {
       const raw = fs.readFileSync(this.hostConfigPath, "utf-8");
-      const value = JSON.parse(raw)?.codexExecutable;
+      const value = JSON.parse(raw)?.[key];
       return typeof value === "string" ? value.trim() : "";
     } catch {
       return "";
@@ -257,9 +258,7 @@ export class RegistryStore {
         next.defaultWorkspaceRoot = patch.defaultWorkspaceRoot.trim();
       }
 
-      if (patch.orchestratorReadOnly !== undefined) {
-        next.orchestratorReadOnly = Boolean(patch.orchestratorReadOnly);
-      }
+      next.orchestratorReadOnly = true;
 
       if (patch.autoRelayOnComplete !== undefined) {
         next.autoRelayOnComplete = patch.autoRelayOnComplete;
@@ -286,16 +285,45 @@ export class RegistryStore {
       }
 
       this.writeKv(KEY_CONFIG, next, now);
-      const saved = this.getConfig();
-      writeGuardConfig(this.storage.dataDir, {
-        orchestratorReadOnly: saved.orchestratorReadOnly,
-      });
-      return saved;
+      return this.getConfig();
     });
   }
 
   public setAutoDetectedExecutable(executablePath: string | null): void {
     this.autoDetectedExecutable = executablePath;
+  }
+
+  public getHostModels(): string[] {
+    return this.readKv<string[]>("host_subagent_models") ?? [];
+  }
+
+  public setHostModels(models: string[]): void {
+    this.writeKv("host_subagent_models", [...new Set(models)], new Date().toISOString());
+  }
+
+  private supportsHostModel(model: string): boolean {
+    const models = this.getHostModels();
+    return model === "inherit" || (models.length ? models.includes(model) : GEMINI_MODEL_TIERS.some(tier => tier === model));
+  }
+
+  public getRoutingDefaults(): RoutingDefaults {
+    return { frontend:"gemini-frontend", backend:"codex-core", search:"dsh-research",
+      reviewCodex:"gemini-review", reviewGemini:"codex-core", ...this.readKv<Partial<RoutingDefaults>>("routing_defaults") };
+  }
+
+  public updateRoutingDefaults(patch: Partial<RoutingDefaults>): RoutingDefaults {
+    return this.storage.withTransaction(() => {
+      for (const [role, id] of Object.entries(patch)) {
+        const profile = this.getProfile(id);
+        if (!profile) throw new Error(`执行者配置不存在：${id}`);
+        if ((role === "frontend" || role === "backend") &&
+            profile.engine !== "codex_cli" && !profile.writable) throw new Error(`执行者配置无实施权限：${id}`);
+        if (role.startsWith("review") && profile.engine === "dsh_cli") throw new Error("独立代码审查需要 Codex 或宿主子代理");
+      }
+      const next = { ...this.getRoutingDefaults(), ...patch };
+      this.writeKv("routing_defaults", next, new Date().toISOString());
+      return next;
+    });
   }
 
   public getCachedModelCatalog(): CachedModelCatalog | null {
@@ -346,6 +374,7 @@ export class RegistryStore {
     routingHint?: string;
     codingGuidelines?: string;
     workspaceMode?: GeminiWorkspaceMode;
+    writable?: boolean;
   }): WorkerProfile {
     const id = input.id.trim().toLowerCase();
     if (!/^[a-z0-9][a-z0-9-_]{1,31}$/.test(id)) {
@@ -357,25 +386,28 @@ export class RegistryStore {
     if (!name) {
       throw new Error("执行者名称不能为空。");
     }
-    if (input.engine !== "codex_cli" && input.engine !== "gemini_subagent") {
+    if (!WORKER_ENGINES.includes(input.engine)) {
       throw new Error(`不支持的执行者引擎: ${String(input.engine)}`);
     }
+    const model = (input.model ?? "").trim();
+    if (input.engine === "gemini_subagent" && model && !this.supportsHostModel(model))
+      throw new Error("请选择宿主支持的模型档位。");
 
     const profile: WorkerProfile = {
       id,
       name,
       engine: input.engine,
       enabled: input.enabled ?? true,
-      model: input.engine === "codex_cli" ? (input.model ?? "").trim() : "",
+      model,
       reasoningEffort: input.engine === "codex_cli" ? (input.reasoningEffort ?? null) : null,
-      allowSubagents:
-        input.engine === "gemini_subagent" ? false : Boolean(input.allowSubagents ?? false),
-      requireReview: input.requireReview ?? (input.engine === "codex_cli"),
+      allowSubagents: false,
+      requireReview: true,
       codingGuidelines: input.codingGuidelines ?? legacyGuidelines(input.strictAntiDefensive ?? input.engine === "codex_cli"),
       routingHint: (input.routingHint ?? "").trim(),
       ...(input.engine === "gemini_subagent"
         ? {
-            workspaceMode: input.workspaceMode ?? "share",
+            writable: Boolean(input.writable),
+            workspaceMode: input.writable ? "branch" : input.workspaceMode ?? "share",
           }
         : {}),
     };
@@ -451,9 +483,12 @@ export class RegistryStore {
       const updated: WorkerProfile = {
         ...existing,
         ...definedPatch,
+        allowSubagents: false,
+        requireReview: true,
         id: existing.id,
         engine: existing.engine,
       };
+      updated.model = updated.model.trim();
       if (updated.engine === "codex_cli") {
         const check = validateReasoningEffortForModel(
           updated.model,
@@ -464,11 +499,15 @@ export class RegistryStore {
         if (!check.valid) {
           throw new Error(check.message);
         }
-      } else {
-        updated.model = "";
+      } else if (updated.engine === "gemini_subagent") {
+        if (updated.model && updated.model !== existing.model && !this.supportsHostModel(updated.model))
+          throw new Error("请选择宿主支持的模型档位。");
         updated.reasoningEffort = null;
-        updated.allowSubagents = false;
-        updated.workspaceMode = updated.workspaceMode ?? "share";
+        updated.workspaceMode = updated.writable ? "branch" : updated.workspaceMode ?? "share";
+      } else {
+        updated.reasoningEffort = null;
+        delete updated.writable;
+        delete updated.workspaceMode;
       }
       profiles[idx] = updated;
       this.writeKv(KEY_PROFILES, profiles, now);

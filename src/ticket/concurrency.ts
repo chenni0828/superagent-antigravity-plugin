@@ -109,11 +109,13 @@ export function reconcileOrphanRuns(storage: SuperAgentDatabase): ReconcileResul
     for (const row of runningRows) {
       // Never prematurely reclaim while the owning MCP process is still alive:
       // a live owner will receive the child's close event and commit the final summary.
-      if (isProcessAlive(row.owner_pid)) {
+      // Native conversations belong to Antigravity and can outlive the MCP server.
+      // The original conversation resumes their receipts or records a host failure.
+      if (row.engine === "gemini_subagent" || isProcessAlive(row.owner_pid)) {
         stillAliveRuns.push(row.run_id);
         continue;
       }
-      if (row.engine !== "gemini_subagent" && isProcessAlive(row.worker_pid)) {
+      if (isProcessAlive(row.worker_pid)) {
         stillAliveRuns.push(row.run_id);
         continue;
       }

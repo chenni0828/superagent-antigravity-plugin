@@ -1,53 +1,34 @@
 <!doctype html>
 <html lang="zh-CN">
-  <head>
-    <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>SuperAgent 控制台</title>
-    <link rel="stylesheet" href="./styles.css" />
-  </head>
-  <body>
-    <div id="app" class="shell">
-      <header class="topbar">
-        <div class="topbar-inner">
-          <nav class="tabs" role="tablist" aria-label="控制台视图">
-            <button id="tab-execution" class="tab active" data-tab="execution" type="button" role="tab"
-              aria-selected="true" aria-controls="view-execution">工作台</button>
-            <button id="tab-settings" class="tab" data-tab="settings" type="button" role="tab" tabindex="-1"
-              aria-selected="false" aria-controls="view-settings">设置</button>
-          </nav>
-          <button type="button" id="activity" class="activity" hidden></button>
+<head>
+  <meta charset="UTF-8" /><meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SuperAgent 流程</title><link rel="stylesheet" href="./styles.css" />
+</head>
+<body>
+  <div id="app" class="shell">
+    <header class="topbar" hidden>
+      <div class="topbar-inner">
+        <nav class="tabs" aria-label="工作台导航">
+          <button type="button" class="tab active" data-tab="workflow" aria-current="page">流程</button>
+          <button type="button" class="tab" data-tab="settings">设置</button>
+        </nav>
+        <span id="scope-label" class="scope-label"></span>
+      </div>
+    </header>
+    <main class="canvas-main">
+      <section id="flow-view" class="view" aria-label="流程"><p class="empty" role="status">正在连接 SuperAgent…</p></section>
+      <section id="settings-view" class="view" aria-label="设置" hidden>
+        <div class="settings-groups" role="group" aria-label="设置分类">
+          <button type="button" class="stage-filter" data-settings="profiles" aria-pressed="true">执行者</button>
+          <button type="button" class="stage-filter" data-settings="workspace" aria-pressed="false">工作区</button>
+          <button type="button" class="stage-filter" data-settings="environment" aria-pressed="false">运行环境</button>
         </div>
-      </header>
-
-      <main class="canvas-main">
-        <div id="relay-notice" role="status" hidden></div>
-        <section id="view-execution" class="view" role="tabpanel" aria-labelledby="tab-execution" tabindex="-1">
-          <div id="work-notices" hidden></div>
-          <div id="composer-mount"></div>
-          <div id="board-mount" class="board-layout"></div>
-        </section>
-
-        <section
-          id="view-settings"
-          class="view"
-          role="tabpanel"
-          aria-labelledby="tab-settings"
-          tabindex="-1"
-          hidden
-        >
-          <div class="settings-groups" role="group" aria-label="设置分类">
-            <button class="stage-filter" type="button" data-settings="profiles" aria-pressed="true">执行者</button>
-            <button class="stage-filter" type="button" data-settings="workspace" aria-pressed="false">工作区</button>
-            <button class="stage-filter" type="button" data-settings="environment" aria-pressed="false">运行环境</button>
-          </div>
-          <div id="registry-mount" class="registry-groups"></div>
-        </section>
-      </main>
-
-      <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
-    </div>
-
-    <script type="module" src="./main.ts"></script>
-  </body>
+        <div id="registry-mount" class="registry-groups"></div>
+        <div id="operations-mount"></div>
+      </section>
+    </main>
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+  </div>
+  <script type="module" src="./main.ts"></script>
+</body>
 </html>
