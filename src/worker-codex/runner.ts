@@ -398,6 +398,7 @@ export class CodexWorkerRunner {
       child = spawn(spec.command, spec.args, {
         cwd: spec.cwd,
         shell: false,
+        detached: process.platform !== "win32",
         windowsHide: true,
         windowsVerbatimArguments: spec.windowsVerbatimArguments,
         stdio: ["pipe", "pipe", "pipe"],
@@ -633,8 +634,21 @@ export class CodexWorkerRunner {
 
   private async terminateProcessTreeAndConfirmDead(
     pid: number,
-    localChild?: ChildProcess
+    localChild?: ChildProcess,
+    requireTreeExit = false
   ): Promise<boolean> {
+    if (requireTreeExit && process.platform !== "win32") {
+      // New workers lead a process group. For a legacy worker without one,
+      // leave the checkout owned by the old assignment until it exits.
+      try { process.kill(-pid,"SIGTERM"); }
+      catch { return !isProcessAlive(pid); }
+      for (let attempt=0;attempt<30;attempt++) {
+        try { process.kill(-pid,attempt===10 ? "SIGKILL" : 0); }
+        catch (error) { return (error as NodeJS.ErrnoException).code==="ESRCH"; }
+        await delay(50);
+      }
+      return false;
+    }
     if (!isProcessAlive(pid)) {
       return true;
     }
@@ -646,6 +660,7 @@ export class CodexWorkerRunner {
           timeout: 4000,
         });
       } catch {
+        if (requireTreeExit) return false;
         try {
           if (localChild) {
             localChild.kill("SIGTERM");
@@ -686,7 +701,7 @@ export class CodexWorkerRunner {
     return !isProcessAlive(pid);
   }
 
-  public async stop(ticketId: string, reason = "人工停止工单"): Promise<TicketRecord> {
+  public async stop(ticketId: string, reason = "人工停止工单", requireTreeExit = false): Promise<TicketRecord> {
     const ticket = this.tickets.getTicketOrThrow(ticketId);
     const activeRun = ticket.activeRunId
       ? this.tickets.getRun(ticket.activeRunId)
@@ -702,7 +717,8 @@ export class CodexWorkerRunner {
     if (targetPid && isProcessAlive(targetPid)) {
       const dead = await this.terminateProcessTreeAndConfirmDead(
         targetPid,
-        handle?.child
+        handle?.child,
+        requireTreeExit
       );
       if (!dead) {
         if (handle) {

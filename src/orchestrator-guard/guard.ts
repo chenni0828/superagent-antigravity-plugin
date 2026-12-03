@@ -45,7 +45,7 @@ const ORIGIN_TOOLS = new Set([
   "open_superagent_console",
   "superagent_mode_card",
   "superagent_probe_capabilities",
-  ...["open", "state", "plan", "decide_plan", "dispatch", "verify", "review", "guidance", "release", "question", "answer", "accept", "read_evidence"].map(action => "superagent_workflow_" + action),
+  ...["open", "state", "plan", "decide_plan", "dispatch", "stage_guidance", "handoff", "verify", "review", "guidance", "release", "question", "answer", "accept", "read_evidence"].map(action => "superagent_workflow_" + action),
 ]);
 
 const ORCHESTRATOR_TRIGGER_TOOLS = ORIGIN_TOOLS;

@@ -60,7 +60,6 @@ export interface DashboardSnapshot {
   dshHealth: DshHealth;
   hostModels: string[];
   modelCatalog: ModelCapability[];
-  routingDefaults: ReturnType<RegistryStore["getRoutingDefaults"]>;
   modelCatalogStatus: ModelCatalogStatus;
   profiles: (Omit<WorkerProfile, "codingGuidelines"> & { codingGuidelines?: string })[];
   selectedTicketDetail: (TicketWorkspacePreflight & {
@@ -95,7 +94,7 @@ export function buildDashboardSnapshot(ctx: SuperAgentAppContext, scope: PanelSc
   return {
     surface: scope.surface,
     workflows: listWorkflows(ctx.storage, conversation, 1),
-    hostModels: ctx.registry.getHostModels(), routingDefaults: ctx.registry.getRoutingDefaults(),
+    hostModels: ctx.registry.getHostModels(),
     tickets, selectedTicketDetail, relayHealth: relayHealth(ctx.storage, Date.now(), conversation),
     capabilities: listCapabilityObservations(ctx.storage, undefined, conversation),
     config: ctx.registry.getConfig(), profiles: ctx.registry.listProfiles().map(profile => {

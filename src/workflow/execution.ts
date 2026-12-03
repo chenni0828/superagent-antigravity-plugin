@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { SuperAgentAppContext as Context } from "../mcp-server/context.js";
 import type { HostOrigin } from "../orchestrator-guard/provenance.js";
 import { createWorkerTicket } from "../ticket/create.js";
@@ -50,8 +50,6 @@ function reserve(ctx: Context, flow: WorkflowSnapshot, item: WorkflowItem, purpo
 function requireDispatchable(flow: WorkflowSnapshot, item: WorkflowItem) {
   if (item.status==="delivered") throw new Error("此项已交付");
   if (item.dependencies.some(id=>flow.items.find(i=>i.id===id)?.status!=="delivered")) throw new Error("依赖项尚未交付");
-  if (flow.mode==="enhanced" && item.role==="plan" && !flow.items.some(i=>i.role==="explore"&&i.status==="delivered"))
-    throw new Error("制订技术计划前须取得探索报告");
   if (item.role==="implement" && flow.status!=="active") throw new Error("计划尚未放行");
 }
 function stagePrompt(flow: WorkflowSnapshot, item: WorkflowItem) {
@@ -63,13 +61,8 @@ function stagePrompt(flow: WorkflowSnapshot, item: WorkflowItem) {
     ...sources.slice(0, 20).map(i=>`参考 ${i.id}：${i.reportUri}`),
     item.role==="plan"?"检索并核实有关技术资料，给出原始来源链接、依赖、阶段与逐项验收条件。":
     item.role==="implement"?"只在当前隔离副本实现。记录真实的验证环境、命令、结果及未执行项。":"只读探索，记录证据、来源与未决问题。",
-    "将问题和结果交给主对话。"].join("\n");
+    "仅执行本轮约定的小阶段；阶段完成或遇阻时立即停止，向主对话报告结果、证据、未完成项和问题，等待指导。"].join("\n");
 }
-function reviewProfile(ctx: Context, ticketEngine: string) {
-  const defaults = ctx.registry.getRoutingDefaults();
-  return ticketEngine === "gemini_subagent" ? defaults.reviewGemini : defaults.reviewCodex;
-}
-
 function hasSearchEvidence(ctx: Context, flow: WorkflowSnapshot, item: WorkflowItem) {
   const sourceIds = flow.items.filter(source => source.role === "explore" && source.status === "delivered" &&
     (item.dependencies.includes(source.id) || item.role === "plan")).map(source => source.runId);
@@ -79,19 +72,17 @@ function hasSearchEvidence(ctx: Context, flow: WorkflowSnapshot, item: WorkflowI
 }
 
 export async function dispatchItem(ctx: Context, origin: HostOrigin, id: string, version: number, itemId: string, selectedProfileId: string | undefined, review: boolean,
-    replaceReviewTicketId?: string) {
+    replaceReviewTicketId?: string, selectionReason?: string) {
   const {flow,item}=itemContext(ctx,origin,id,version,itemId);
   requireDispatchable(flow,item);
-  const defaults = ctx.registry.getRoutingDefaults();
   const source = review && item.ticketId ? ctx.tickets.getTicket(item.ticketId) : null;
-  const defaultProfile = item.domain === "frontend" ? defaults.frontend : item.domain === "backend" ? defaults.backend :
-    item.domain === "search" ? defaults.search : "codex-core";
   const assigned = assignment(ctx.storage,id,item.id,item.revision,review?"review":"work");
-  if (!review && item.preferredProfileId && selectedProfileId && item.preferredProfileId !== selectedProfileId)
+  if (!review && !assigned && item.preferredProfileId && selectedProfileId && item.preferredProfileId !== selectedProfileId)
     throw new Error("本项已登记用户指定的执行者，请更新计划中的指定后再改派。");
-  const profileId = selectedProfileId ?? assigned?.profile ?? (review && source ? reviewProfile(ctx, source.engine) :
-    item.preferredProfileId ?? defaultProfile);
-  const profile=ctx.registry.getProfile(profileId);
+  const profileId = selectedProfileId ?? assigned?.profile ?? (review && source ? "@main" :
+    item.preferredProfileId);
+  if (!profileId) throw new Error("请根据执行者职责选择 profileId。");
+  const profile = review && profileId === "@main" ? { enabled:true, engine:"@main" as const } : ctx.registry.getProfile(profileId);
   if (!profile?.enabled) throw new Error(`执行者 ${profileId} 不可用，请由原对话核对后改派。`);
   const isCode=!review && item.role==="implement", isPlan=!review && item.role==="plan";
   if (isCode && profile.engine !== "codex_cli" && !(profile.engine === "gemini_subagent" && profile.writable))
@@ -153,6 +144,9 @@ export async function dispatchItem(ctx: Context, origin: HostOrigin, id: string,
         a.flow=? AND a.item=? AND a.revision=? AND a.purpose='review' AND a.retired=1 AND t.id=?`).get(id,item.id,item.revision,replaceReviewTicketId))
         throw new Error("替换请求中的审查工单不属于当前计划项");
     }
+    if (review && assigned?.profile === "@main" && profileId !== "@main" && !assigned.ticketId) {
+      ctx.storage.db.prepare("UPDATE workflow_assignments SET retired=1 WHERE id=?").run(assigned.id);
+    }
     const reserved = reserve(ctx,flow,item,review?"review":"work",profileId,base,sourceRun,candidate,snapshot);
     if (isCode) claimWriteSlot(ctx.storage, flow.workspaceRoot, reserved);
     return reserved;
@@ -160,7 +154,7 @@ export async function dispatchItem(ctx: Context, origin: HostOrigin, id: string,
   if (isCode) {
     try {
       const tip = workflowIntegrationTip(ctx.storage,id,flow.workspaceRoot);
-      if (!a.ticketId && tip !== a.base_sha) {
+      if (!a.ticketId && tip !== a.base_sha && !ctx.storage.db.prepare("SELECT 1 FROM workflow_handoffs WHERE successor=?").get(a.id)) {
         ctx.storage.db.prepare("UPDATE workflow_assignments SET base_sha=? WHERE id=?").run(tip,a.id);
         a.base_sha = tip;
       }
@@ -173,6 +167,11 @@ export async function dispatchItem(ctx: Context, origin: HostOrigin, id: string,
     const source=ctx.tickets.getRun(sourceRun!)!;
     const verify = assignment(ctx.storage,id,item.id,item.revision,"verify");
     const dir=prepareEvidence(ctx.storage,flow.workspaceRoot,a,source,acceptanceChecks(stageAcceptanceItem(flow,item)),verify);
+    if (profile.engine === "@main") return {
+      receipt:{mode:"main_review",ticketId:sourceId!,candidateSha:candidate,evidenceDirectory:dir,workerSummary:source.summary?.slice(0,1600),
+        instructions:"先看摘要；大 Diff 可再次调用 review 指定独立执行者详审。亲自审查时逐页核对，release 时在 reviewReport 附上页回执、CHECKS JSON、APPROVE 提交号和审核意见。"},
+      flow:readWorkflow(ctx.storage,id)
+    };
     prompt=`独立只读审查项目 ${item.title}。需求：${flow.goal}。验收条件：${item.acceptance}。\n`+
       `仅审查冻结候选 ${candidate}（基线 ${base}）。逐页读取 ${dir} 中的编号文本，核对每项变更与实际验证证据。`+
       "报告附所有 PAGE_RECEIPT。单独一行 CHECKS 后紧跟 JSON 数组，每个验收项包含 id、result（passed/failed/blocked/not_run）、detail；"+
@@ -180,6 +179,8 @@ export async function dispatchItem(ctx: Context, origin: HostOrigin, id: string,
       `只有全部验收条件满足时才单独写一行 APPROVE ${candidate}。用 verification_summary 记录核验方式与结果。\n`+
       "另给主对话一份简短指导：用「给用户的指导」作独立标题，随后写已证实的结果、仍需补验的事项、下一步和用户待决问题。保留原证据与不确定性。";
   } else {
+    const transfer=ctx.storage.db.prepare("SELECT report FROM workflow_handoffs WHERE successor=?").get(a.id);
+    if (transfer) prompt+="\n上轮交接报告：\n"+transfer.report;
     const previous=ctx.storage.db.prepare(`SELECT a.note,a.purpose,a.candidate,a.base_sha,t.worktree_path,t.id,
       coalesce(a.report_uri,t.report_uri) AS artifact,(SELECT substr(summary,1,2400) FROM ticket_runs WHERE ticket_id=t.id
       ORDER BY started_at DESC,rowid DESC LIMIT 1) AS summary FROM workflow_assignments a LEFT JOIN tickets t
@@ -204,7 +205,7 @@ export async function dispatchItem(ctx: Context, origin: HostOrigin, id: string,
   const ticket=ctx.tickets.getTicketOrThrow(receipt.ticketId);
   if (ticket.originConversation!==origin.conversationId || ticket.dispatchId!==a.id || ticket.baseCommitSha!==a.base_sha && isCode)
     throw new Error("建单基线与计划不符，请从本地 main 派发");
-  if (!receipt.reused) logEvent(ctx.storage,id,origin,review?"review_dispatched":"dispatched",`${item.id} → ${receipt.ticketId} · ${profileId}`);
+  if (!receipt.reused) logEvent(ctx.storage,id,origin,review?"review_dispatched":"dispatched",`${item.id} → ${receipt.ticketId} · ${profileId}${selectionReason ? " · "+selectionReason : ""}`);
   if (profile.engine==="gemini_subagent") ctx.storage.db.prepare("INSERT OR REPLACE INTO kv_settings VALUES(?,?,?)")
     .run("native-prompt:"+a.id,JSON.stringify(prompt),new Date().toISOString());
   ctx.syncEngineTools();
@@ -262,7 +263,8 @@ export async function guideItem(ctx: Context, origin: HostOrigin, id: string, ve
     return {decision,reportUri:uri,flow:readWorkflow(ctx.storage,id)};
   }
   if (existing?.released && existing.work_run === source.runId) return {flow};
-  const profileId = selectedProfileId ?? existing?.profile ?? reviewProfile(ctx,ticket.engine);
+  const profileId = selectedProfileId ?? existing?.profile;
+  if (!profileId) throw new Error("主对话直接提供指导；需要第二意见时请指定执行者。");
   const profile = ctx.registry.getProfile(profileId);
   if (!profile?.enabled || profile.engine === "dsh_cli") throw new Error("请在原对话选择可用的独立指导配置。");
   const events = checkpoint ? ctx.storage.db.prepare(
@@ -322,9 +324,104 @@ export async function guideItem(ctx: Context, origin: HostOrigin, id: string, ve
     flow:readWorkflow(ctx.storage,id)};
 }
 
+function writeMainReport(origin: HostOrigin, filename: string, report: string) {
+  if (!origin.artifactDirectoryPath) throw new Error("缺少原对话 Artifact 目录。");
+  const file = path.join(fs.realpathSync(origin.artifactDirectoryPath),filename);
+  try { fs.writeFileSync(file,report,{flag:"wx"}); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code!=="EEXIST" || fs.realpathSync(file)!==file || fs.readFileSync(file,"utf8")!==report) throw error;
+  }
+  return pathToFileURL(file).href;
+}
+
+export async function handoffItem(ctx: Context, origin: HostOrigin, id: string, version: number, itemId: string,
+  ticketId: string, profileId: string, reason: string) {
+  const {flow,item}=itemContext(ctx,origin,id,version,itemId);
+  requireDispatchable(flow,item);
+  const old=assignment(ctx.storage,id,item.id,item.revision,"work");
+  if (!old || old.released || item.role!=="implement") throw new Error("没有可交接的实施项。");
+  if (old.ticketId!==ticketId) {
+    if (!ctx.storage.db.prepare("SELECT 1 FROM workflow_handoffs h JOIN tickets t ON t.dispatch_id=h.source WHERE h.successor=? AND t.id=?").get(old.id,ticketId)
+      || old.profile!==profileId) throw new Error("交接目标已变化。");
+    return dispatchItem(ctx,origin,id,version,itemId,profileId,false);
+  }
+  const replacement=ctx.registry.getProfile(profileId);
+  if (!replacement?.enabled || !(replacement.engine==="codex_cli" || replacement.engine==="gemini_subagent" && replacement.writable))
+    throw new Error("请选择可实施的执行者。");
+  ctx.storage.withTransaction(()=>{
+    ctx.storage.db.prepare("INSERT OR IGNORE INTO workflow_transfer_requests VALUES(?,?,?)").run(old.id,profileId,reason);
+    const saved=ctx.storage.db.prepare("SELECT profile,reason FROM workflow_transfer_requests WHERE source=?").get(old.id);
+    if (saved?.profile!==profileId || saved.reason!==reason) throw new Error("另一项交接已登记，请按原请求恢复。");
+  });
+  let source=ctx.tickets.getTicketOrThrow(ticketId);
+  if (source.activeRunId) {
+    if (source.engine!=="codex_cli") throw new Error("请先终止宿主子会话并用 stop_ticket 登记停止回执。");
+    source=await ctx.codexRunner.stop(ticketId,"主对话要求交接："+reason,true);
+  }
+  ctx.storage.withTransaction(()=>{
+    itemContext(ctx,origin,id,version,itemId);
+    if (assignment(ctx.storage,id,item.id,item.revision,"work")?.id!==old.id) throw new Error("工单已换人，请重试原请求。");
+    for (const purpose of ["review","verify","checkpoint","guidance"] as const) {
+      if (assignment(ctx.storage,id,item.id,item.revision,purpose)?.ticketStatus==="running") throw new Error("请先停止该项的并行核查轮次。");
+    }
+    const frozen=freezeTicketCandidate(ctx.tickets.getTicketOrThrow(ticketId),true,true);
+    const report=[reason,old.runId && ctx.tickets.getRun(old.runId)?.summary,
+      ...ctx.storage.db.prepare("SELECT report FROM workflow_advice WHERE assignment=? ORDER BY rowid").all(old.id).map(row=>String(row.report))].filter(Boolean).join("\n\n");
+    ctx.storage.db.prepare("UPDATE workflow_assignments SET retired=1,note=? WHERE flow=? AND item=? AND revision=? AND retired=0").run(reason,id,item.id,item.revision);
+    const next=reserve(ctx,flow,item,"work",profileId,frozen.candidateSha,null,null,null);
+    ctx.storage.db.prepare("INSERT INTO workflow_handoffs VALUES(?,?,?)").run(old.id,next.id,report);
+    logEvent(ctx.storage,id,origin,"handoff",item.id+" · "+ticketId+" → "+profileId+" · "+frozen.candidateSha);
+  });
+  return dispatchItem(ctx,origin,id,version,itemId,profileId,false);
+}
+
+/** A completed worker run is the stable report identifier across retries. */
+export function stageGuidance(ctx: Context, origin: HostOrigin, id: string, version: number, itemId: string,
+  runId: string, decision: "continue"|"rework"|"verify"|"accept", report: string) {
+  const { item } = itemContext(ctx,origin,id,version,itemId);
+  const work = assignment(ctx.storage,id,item.id,item.revision,"work");
+  if (!work?.ticketId || work.released) throw new Error("本阶段没有待指导的工单。");
+  const ticket = ctx.tickets.getTicketOrThrow(work.ticketId);
+  const source = ctx.tickets.getRun(runId);
+  if (!source || source.ticketId !== ticket.id || source.status === "running") throw new Error("请等待本轮报告。");
+  if (ctx.storage.db.prepare("SELECT 1 FROM workflow_transfer_requests WHERE source=?").get(work.id)) throw new Error("本轮已登记交接，请恢复交接请求。");
+  const key = "guidance-"+runId;
+  const existing = ctx.storage.db.prepare("SELECT report,decision,uri FROM workflow_advice WHERE run_id=?").get(runId);
+  if (existing && (existing.report!==report || existing.decision!==decision)) throw new Error("本轮指导已记录，请核对原文。");
+  const prior = ctx.tickets.dispatchReceipt(ticket.id,key);
+  if (prior) return {receipt:prior,reportUri:existing?.uri};
+  if (work.runId !== runId || ticket.activeRunId) throw new Error("指导目标已经变化。");
+  const resume = decision==="continue" || decision==="rework";
+  if (resume && ticket.engine!=="codex_cli") throw new Error("原生执行者需使用返工或交接入口重新派发。");
+  const uri = writeMainReport(origin,key+".md",report);
+  ctx.storage.withTransaction(()=>{
+    const saved=ctx.storage.db.prepare("INSERT OR IGNORE INTO workflow_advice VALUES(?,?,?,?,?)").run(runId,work.id,decision,report,uri);
+    if (saved.changes) logEvent(ctx.storage,id,origin,"stage_guidance",item.id+" · "+runId+" · "+decision+" · "+uri);
+    const row=ctx.storage.db.prepare("SELECT decision,report FROM workflow_advice WHERE run_id=?").get(runId);
+    if(row?.decision!==decision || row.report!==report) throw new Error("本轮已登记另一份指导。");
+  });
+  if (!resume) return {reportUri:uri,flow:readWorkflow(ctx.storage,id)};
+  const related = ["review","verify","guidance","checkpoint"] as const;
+  ctx.storage.withTransaction(()=>{
+    for (const purpose of related) {
+      const prior=assignment(ctx.storage,id,item.id,item.revision,purpose);
+      if (prior?.ticketStatus==="running") throw new Error("请先结束本轮正在进行的核查。");
+      if (prior) ctx.storage.db.prepare("UPDATE workflow_assignments SET retired=1 WHERE id=?").run(prior.id);
+    }
+  });
+  const result=ctx.codexRunner.dispatch({ticketId:ticket.id,dispatchId:key,isHumanFollowup:false,source:"review_rework",
+    prompt:"主对话对上一阶段的指导：\n"+report+"\n仅执行下一个约定阶段，完成或受阻时停止并提交报告。"});
+  return {receipt:ctx.tickets.dispatchReceipt(ticket.id,key),mode:result.mode,reportUri:uri};
+}
+
 function requireGuidance(ctx: Context, flow: WorkflowSnapshot, item: WorkflowItem, work: Assignment, allowVerification: boolean) {
   const guide = assignment(ctx.storage,flow.id,item.id,item.revision,"guidance");
-  if (!guide?.released || guide.work_run !== work.runId) throw new Error("请先记录本轮报告的独立指导。");
+  if (!guide || guide.work_run !== work.runId) {
+    const advice=ctx.storage.db.prepare("SELECT decision FROM workflow_advice WHERE run_id=?").get(work.runId);
+    if (advice?.decision==="accept" || allowVerification && advice?.decision==="verify") return;
+    throw new Error("请先记录本轮阶段指导。");
+  }
+  if (!guide.released || guide.work_run !== work.runId) throw new Error("请先记录本轮报告的独立指导。");
   if (guide.verification === "ask") {
     const answered = ctx.storage.db.prepare(`SELECT 1 FROM workflow_events e JOIN workflow_assignments a ON a.flow=e.flow
       WHERE a.id=? AND e.kind='answer' AND e.id>a.release_event LIMIT 1`).get(guide.id);
@@ -393,12 +490,13 @@ export async function dispatchVerifier(ctx: Context, origin: HostOrigin, id: str
   if (!receipt.reused) logEvent(ctx.storage,id,origin,"verify_dispatched",itemId+" → "+receipt.ticketId+" · "+profileId+" · "+candidateSha);
   return {receipt,flow:readWorkflow(ctx.storage,id)};
 }
-export function releaseItem(ctx: Context, origin: HostOrigin, id: string, version: number, itemId: string, approve: boolean, note: string) {
+export function releaseItem(ctx: Context, origin: HostOrigin, id: string, version: number, itemId: string, approve: boolean, note: string, reviewReport?: string) {
   const {flow,item}=itemContext(ctx,origin,id,version,itemId);
   if (item.status==="delivered") return flow;
   const work=assignment(ctx.storage,id,item.id,item.revision,"work"), review=assignment(ctx.storage,id,item.id,item.revision,"review");
   const verify = assignment(ctx.storage,id,item.id,item.revision,"verify");
   if (!work) throw new Error("没有此项的派发回执");
+  if (ctx.storage.db.prepare("SELECT 1 FROM workflow_transfer_requests WHERE source=?").get(work.id)) throw new Error("本轮已登记交接，请先完成交接。");
   if (!approve) {
     const integrated=integrationRow(ctx.storage,id);
     if (work.note && work.candidate && integrated && runGit(flow.workspaceRoot,["merge-base","--is-ancestor",work.candidate,"refs/heads/"+integrated.branch],{allowFailure:true}).exitCode===0 ||
@@ -407,12 +505,12 @@ export function releaseItem(ctx: Context, origin: HostOrigin, id: string, versio
     let previousCandidate=review?.candidate ?? verify?.candidate ?? work.candidate;
     if (!previousCandidate && item.role==="implement" && work.ticketId && ["ready","review_required"].includes(work.ticketStatus ?? ""))
       previousCandidate=freezeTicketCandidate(ctx.tickets.getTicketOrThrow(work.ticketId)).candidateSha;
-    const report=review?.runId && ctx.tickets.getRun(review.runId)?.outcome==="ready" ? publishEvidence(ctx,review,origin) : null;
+    const report=review?.profile==="@main" ? writeMainReport(origin,review.id+"-rework.md",reviewReport?.trim() || note) : review?.runId && ctx.tickets.getRun(review.runId)?.outcome==="ready" ? publishEvidence(ctx,review,origin) : null;
     ctx.storage.withTransaction(()=>{
       ctx.storage.db.prepare("UPDATE workflow_assignments SET candidate=? WHERE id=?").run(previousCandidate,work.id);
       if (review && report) ctx.storage.db.prepare("UPDATE workflow_assignments SET report_uri=? WHERE id=?").run(report,review.id);
       ctx.storage.db.prepare("UPDATE workflow_assignments SET retired=1,note=? WHERE flow=? AND item=? AND revision=? AND retired=0")
-        .run(note,id,item.id,item.revision);
+        .run([note,reviewReport?.trim()].filter(Boolean).join("\n\n"),id,item.id,item.revision);
       logEvent(ctx.storage,id,origin,"rework",item.id+" · "+note);
     });
     return readWorkflow(ctx.storage,id);
@@ -431,23 +529,26 @@ export function releaseItem(ctx: Context, origin: HostOrigin, id: string, versio
   } else {
     requireDispatchable(flow,item);
     if (!review || review.work_run!==run.runId || !review.candidate || !review.snapshot) throw new Error("本轮候选缺少独立审查");
-    const checked=completedRun(ctx,review);
-    if (checked.ticket.sourceTicketId!==ticket.id || checked.ticket.id===ticket.id ||
+    const mainReview = review.profile === "@main" && !review.ticketId;
+    const checked=mainReview ? null : completedRun(ctx,review);
+    if (checked && (checked.ticket.sourceTicketId!==ticket.id || checked.ticket.id===ticket.id ||
         checked.ticket.engine==="codex_cli" && (checked.run.sandboxMode!=="read-only" || checked.ticket.baseCommitSha!==review.candidate ||
         !!run.threadId && checked.run.threadId===run.threadId) ||
         checked.ticket.engine==="gemini_subagent" && (!checked.run.subagentConversationId || checked.run.subagentConversationId===origin.conversationId ||
-          checked.run.subagentConversationId===run.subagentConversationId))
+          checked.run.subagentConversationId===run.subagentConversationId)))
       throw new Error("独立审查会话、基线或只读权限不符");
-    reviewCoverage(ctx.storage,review,checked.run.summary ?? "");
+    const summary = checked?.run.summary ?? reviewReport ?? "";
+    if (mainReview && !/^#{0,6}\s*给用户的指导[：:]?\s*\r?\n\S/m.test(summary)) throw new Error("请在主审报告中写明给用户的指导。");
+    reviewCoverage(ctx.storage,review,summary);
     const verified = verify ? verifiedRun(ctx,verify,ticket.id,run.runId,review.candidate,review.snapshot) : null;
-    if (verified && (verified.threadId === checked.run.threadId || !verify?.report_uri)) throw new Error("须由独立审查会话核验已交付的验证证据。");
-    results=checkReviewResults(ctx.storage,stageAcceptanceItem(flow,item),work,checked.run,review,verified);
+    if (verified && (verified.threadId === checked?.run.threadId || !verify?.report_uri)) throw new Error("须由独立审查会话核验已交付的验证证据。");
+    results=checkReviewResults(ctx.storage,stageAcceptanceItem(flow,item),work,checked?.run ?? {summary,engine:"@main",projectRoot:flow.workspaceRoot,runId:""},review,verified);
     if (run.outcome === "blocked" && (!verified || !results.some(r => r.runId === verified.runId && r.result === "passed")))
       throw new Error("受阻轮次须取得独立验证者在当前候选上的实际通过证据。");
-    if (!checked.run.verificationSummary?.trim()) throw new Error("独立审查缺少验证结果");
-    uri=publishEvidence(ctx,review,origin);
-    verification=checked.run.verificationSummary;
-    const guidance = checked.run.summary?.split(/^(?:#{1,6}\s*)?给用户的指导[：:]?\s*$/m)[1];
+    if (checked && !checked.run.verificationSummary?.trim()) throw new Error("独立审查缺少验证结果");
+    uri=checked ? publishEvidence(ctx,review,origin) : writeMainReport(origin,review.id+"-review.md",summary);
+    verification=checked?.run.verificationSummary ?? note;
+    const guidance = summary.split(/^(?:#{1,6}\s*)?给用户的指导[：:]?\s*$/m)[1];
     reviewAdvice = guidance?.split(/^(?:CHECKS |APPROVE |PAGE_RECEIPT )/m)[0]?.trim().slice(0,1600) || verification;
     {
       if(ticket.engine!=="gemini_subagent" || !ticket.worktreePath || fs.existsSync(ticket.worktreePath)) {

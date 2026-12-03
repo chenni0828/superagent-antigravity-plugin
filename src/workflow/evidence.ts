@@ -80,7 +80,7 @@ export function prepareEvidence(db: SuperAgentDatabase, repo: string, review: As
   }
   return dir;
 }
-export function checkReviewResults(db: SuperAgentDatabase, item: WorkflowItem, work: Assignment, reviewer: TicketRunRecord,
+export function checkReviewResults(db: SuperAgentDatabase, item: WorkflowItem, work: Assignment, reviewer: Pick<TicketRunRecord,"runId"|"summary"|"projectRoot"> & {engine:TicketRunRecord["engine"]|"@main"},
   review: Assignment, verifier: TicketRunRecord | null = null): CheckResult[] {
   const encoded=reviewer.summary?.split(/\r?\n/).find(line=>line.startsWith("CHECKS "))?.slice(7);
   if (!encoded) throw new Error("审查报告缺少逐项 CHECKS 验收结果");

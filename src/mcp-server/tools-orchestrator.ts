@@ -107,7 +107,6 @@ export function registerOrchestratorTools(
         slotUsage: ctx.tickets.getSlotUsage(config),
         enabledEngines,
         enabledProfiles: enabledProfiles.map(routingProfile),
-        routingDefaults: ctx.registry.getRoutingDefaults(),
         ...(exposeGemini
           ? {
               extensionGuides: {

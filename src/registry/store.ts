@@ -1,8 +1,7 @@
 import { withdrawNotifications } from "../notification/outbox.js";
 import fs from "node:fs";
 import path from "node:path";
-import type { RoutingDefaults } from "../workflow/types.js";
-import { CODEX_SPEEDS, GEMINI_MODEL_TIERS, WORKER_ENGINES } from "../shared/types.js";
+import { CODEX_SPEEDS, WORKER_ENGINES } from "../shared/types.js";
 import type {
   GeminiWorkspaceMode,
   ModelCapability,
@@ -140,11 +139,12 @@ export class RegistryStore {
       if (!existingConfig) {
         this.writeKv(KEY_CONFIG, DEFAULT_CONFIG, now);
       }
+      const migratedRoles = this.readKv<boolean>("role_profiles_v1");
       const existingProfiles = this.readKv<WorkerProfile[]>(KEY_PROFILES);
       if (!existingProfiles) {
         this.writeKv(KEY_PROFILES, DEFAULT_PROFILES, now);
       } else {
-        const migrated = existingProfiles.map(normalizeProfile);
+        const migrated = existingProfiles.filter(profile => profile.id !== "gemini-review" || migratedRoles).map(normalizeProfile);
         if (!this.readKv<boolean>(KEY_HARNESS_DEFAULTS)) {
           for (const profile of DEFAULT_PROFILES.filter(item => item.id === "dsh-research" || item.id === "gemini-frontend")) {
             if (!migrated.some(item => item.id === profile.id)) migrated.push(profile);
@@ -152,6 +152,7 @@ export class RegistryStore {
         }
         if (JSON.stringify(existingProfiles) !== JSON.stringify(migrated)) this.writeKv(KEY_PROFILES, migrated, now);
       }
+      if (!migratedRoles) this.writeKv("role_profiles_v1", true, now);
       if (!this.readKv<boolean>(KEY_HARNESS_DEFAULTS)) this.writeKv(KEY_HARNESS_DEFAULTS, true, now);
     });
   }
@@ -303,27 +304,7 @@ export class RegistryStore {
 
   private supportsHostModel(model: string): boolean {
     const models = this.getHostModels();
-    return model === "inherit" || (models.length ? models.includes(model) : GEMINI_MODEL_TIERS.some(tier => tier === model));
-  }
-
-  public getRoutingDefaults(): RoutingDefaults {
-    return { frontend:"gemini-frontend", backend:"codex-core", search:"dsh-research",
-      reviewCodex:"gemini-review", reviewGemini:"codex-core", ...this.readKv<Partial<RoutingDefaults>>("routing_defaults") };
-  }
-
-  public updateRoutingDefaults(patch: Partial<RoutingDefaults>): RoutingDefaults {
-    return this.storage.withTransaction(() => {
-      for (const [role, id] of Object.entries(patch)) {
-        const profile = this.getProfile(id);
-        if (!profile) throw new Error(`执行者配置不存在：${id}`);
-        if ((role === "frontend" || role === "backend") &&
-            profile.engine !== "codex_cli" && !profile.writable) throw new Error(`执行者配置无实施权限：${id}`);
-        if (role.startsWith("review") && profile.engine === "dsh_cli") throw new Error("独立代码审查需要 Codex 或宿主子代理");
-      }
-      const next = { ...this.getRoutingDefaults(), ...patch };
-      this.writeKv("routing_defaults", next, new Date().toISOString());
-      return next;
-    });
+    return model === "inherit" || models.includes(model);
   }
 
   public getCachedModelCatalog(): CachedModelCatalog | null {

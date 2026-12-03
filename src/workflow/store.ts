@@ -34,10 +34,18 @@ export function readWorkflow(db: SuperAgentDatabase, id: string, eventLimit = -1
   const row = workflowRow(db, id);
   const assignments = db.db.prepare(currentAssignments).all(id) as unknown as Assignment[];
   const current = new Map(assignments.map(a=>[JSON.stringify([a.item,a.revision,a.purpose]),a]));
+  const latestAdvice=new Map(db.db.prepare(`SELECT g.assignment,g.report,g.uri,g.run_id,g.decision FROM workflow_advice g
+    JOIN workflow_assignments a ON a.id=g.assignment WHERE a.flow=? AND a.retired=0 ORDER BY g.rowid`).all(id).map(g=>[g.assignment,g]));
+  const transfers=new Map(db.db.prepare(`SELECT coalesce(h.successor,a.id) AS owner,t.id AS ticketId,r.profile,r.reason,h.successor
+    FROM workflow_transfer_requests r JOIN workflow_assignments a ON a.id=r.source JOIN tickets t ON t.dispatch_id=a.id
+    LEFT JOIN workflow_handoffs h ON h.source=a.id WHERE a.flow=?`).all(id).map(r=>[r.owner,r]));
   const items = (JSON.parse(row.items) as StoredItem[]).map((item): WorkflowItem => {
     const lookup = (purpose: Assignment["purpose"]) => current.get(JSON.stringify([item.id,item.revision,purpose]));
     const work = lookup("work"), review = lookup("review"), verifier = lookup("verify"), guide = lookup("guidance");
     const adviser = review ?? guide ?? lookup("checkpoint");
+    const advice=work && latestAdvice.get(work.id);
+    const transfer=work && transfers.get(work.id);
+    const pendingAdvice=advice && advice.run_id===work?.runId && ["continue","rework"].includes(String(advice.decision));
     const state = work?.ticketStatus;
     const blocked = (status?: string | null) => ["failed","stopped","needs_input","blocked","out_of_scope"].includes(status || "");
     const status = work?.released ? "delivered" : blocked(verifier?.ticketStatus) || blocked(review?.ticketStatus) ? "blocked" :
@@ -46,17 +54,20 @@ export function readWorkflow(db: SuperAgentDatabase, id: string, eventLimit = -1
       !verifier && blocked(state) ? "blocked" :
       review || state === "review_required" || state === "ready" || state === "archived" ? "review" :
       state === "running" && work?.executionConfirmed ? "running" : work?.ticketId ? "created" : "planned";
-    return {...item,status,ticketId:work?.ticketId ?? null,runId:work?.runId ?? null,candidateSha:review?.candidate ?? verifier?.candidate ?? work?.candidate ?? null,
+    return {...item,status,
+      ...(transfer && (!transfer.successor || !work?.runId) ? {pendingHandoff:{ticketId:String(transfer.ticketId),profileId:String(transfer.profile),reason:String(transfer.reason)}} : {}),
+      ...(pendingAdvice ? {pendingGuidance:{runId:work?.runId,decision:advice.decision,reportUri:advice.uri}} : {}),
+      ticketId:work?.ticketId ?? null,runId:work?.runId ?? null,candidateSha:review?.candidate ?? verifier?.candidate ?? work?.candidate ?? null,
       reviewTicketId:review?.ticketId ?? null,reviewRunId:review?.runId ?? null, reportUri:work?.report_uri ?? null,
       verifierTicketId:verifier?.ticketId ?? null, verifierRunId:verifier?.runId ?? null, verifierProfile:verifier?.profile ?? null, verifierReportUri:verifier?.report_uri ?? null,
       verification:work?.verification ?? null,baseSha:review?.base_sha ?? verifier?.base_sha ?? work?.base_sha ?? null,owner:review?.profile ?? verifier?.profile ?? work?.profile ?? null,
       checkResults:JSON.parse(work?.checks_json ?? "[]"),
       ...(adviser ? {guidance:{ status:(adviser.released || adviser === review && work?.released) ? "recorded" : adviser.ticketStatus ?? "queued",
-        handler:adviser.profile, report:adviser.note ?? adviser.verification ?? work?.verification ?? null, reportUri:adviser.report_uri ?? (adviser === review ? work?.report_uri ?? null : null) }} : {})};
+        handler:adviser.profile==="@main"?"主对话":adviser.profile, report:adviser.note ?? adviser.verification ?? work?.verification ?? null, reportUri:adviser.report_uri ?? (adviser === review ? work?.report_uri ?? null : null) }} : advice ? {guidance:{status:"recorded",handler:"主对话",report:String(advice.report).slice(0,1600),reportUri:String(advice.uri)}} : {})};
   });
   const events = db.db.prepare(`SELECT id,kind,message,created_at AS createdAt,model FROM workflow_events
     WHERE flow=? ORDER BY id DESC LIMIT ?`).all(id,eventLimit).reverse() as unknown as WorkflowSnapshot["events"];
-  return {id,integration:integrationView(db,id),conversationId:row.conversation,workspaceRoot:row.workspace,goal:row.goal,mode:row.mode,
+  return {id,integration:integrationView(db,id),conversationId:row.conversation,workspaceRoot:row.workspace,goal:row.goal,mode:"ordinary",
     status:row.question ? "waiting_user" : row.state,version:row.version,items,events,question:row.question};
 }
 export function listWorkflows(db: SuperAgentDatabase, originConversation?: string, eventLimit = -1): WorkflowSnapshot[] {
@@ -79,7 +90,7 @@ export function userInput(origin: HostOrigin, quote: string | undefined) {
     throw new Error("请引用原对话当前用户的完整回复");
   return quote.trim();
 }
-export function openWorkflow(db: SuperAgentDatabase, origin: HostOrigin, workspace: string, goal?: string, mode?: WorkflowMode, quote?: string) {
+export function openWorkflow(db: SuperAgentDatabase, origin: HostOrigin, workspace: string, goal?: string) {
   return db.withTransaction(() => {
     const previous = db.db.prepare(`SELECT id FROM workflows WHERE conversation=? AND state!='completed' AND
       (workspace=? OR workspace='' OR ?='') ORDER BY (workspace=?) DESC,created_at DESC LIMIT 1`).get(origin.conversationId,workspace,workspace,workspace);
@@ -87,27 +98,14 @@ export function openWorkflow(db: SuperAgentDatabase, origin: HostOrigin, workspa
       const row = workflowRow(db,String(previous.id));
       if (!row.workspace && workspace) db.db.prepare("UPDATE workflows SET workspace=? WHERE id=?").run(workspace,row.id);
       if (!row.goal && goal) db.db.prepare("UPDATE workflows SET goal=? WHERE id=?").run(goal,row.id);
-      if (mode==="enhanced" && row.mode!=="enhanced") {
-        requireEnhancedIntent(origin,quote);
-        if (row.question || row.state==="awaiting_acceptance") throw new Error("请先处理当前待决事项");
-        db.db.prepare("UPDATE workflows SET mode='enhanced',state='planning' WHERE id=?").run(row.id);
-        logEvent(db,row.id,origin,"mode","用户在原对话启用了增强流程");
-      }
       return readWorkflow(db,row.id);
     }
-    if (mode==="enhanced") requireEnhancedIntent(origin,quote);
     const id = randomUUID();
     db.db.prepare("INSERT INTO workflows(id,conversation,workspace,goal,mode,created_at) VALUES(?,?,?,?,?,?)")
-      .run(id,origin.conversationId,workspace,goal ?? "",mode ?? "ordinary",new Date().toISOString());
+      .run(id,origin.conversationId,workspace,goal ?? "","ordinary",new Date().toISOString());
     logEvent(db,id,origin,"open",goal || "进入初始讨论");
     return readWorkflow(db,id);
   });
-}
-function requireEnhancedIntent(origin:HostOrigin,quote?:string) {
-  const input=userInput(origin,quote);
-  if (/[?？]|(?:暂不|不要|先别|不用|不想|如果|要不要|考虑|是否|don't|do not)/iu.test(input) ||
-    !/(?:进入|启动|走|启用|开启|开始|按|切换到?|选用|使用|选择).{0,12}增强(?:工作流|流程|模式)|^(?:增强(?:工作流|流程|模式)|(?:(?:use|enable|start|enter) )?enhanced(?: mode| workflow)?)[。!.！\s]*$/iu.test(input))
-    throw new Error("请在原对话明确选择进入增强流程");
 }
 function orderedItems(items: PlanItem[]) {
   const byId = new Map(items.map(i=>[i.id,i]));
@@ -167,7 +165,7 @@ export function savePlan(db: SuperAgentDatabase, origin: HostOrigin, id: string,
     const next = ordered.map(item=>({...item,revision:changed.has(item.id) ? version+1 : before.get(item.id)!.revision}));
     const json = JSON.stringify(next);
     db.db.prepare("INSERT INTO workflow_versions VALUES(?,?,?,?)").run(id,version+1,json,reason);
-    db.db.prepare("UPDATE workflows SET version=?,items=?,state=? WHERE id=?").run(version+1,json,row.mode==="ordinary"?"active":"planning",id);
+    db.db.prepare("UPDATE workflows SET version=?,items=?,state=? WHERE id=?").run(version+1,json,"active",id);
     logEvent(db,id,origin,"plan",`计划 v${version+1} · ${reason}`);
     return readWorkflow(db,id);
   });
@@ -175,10 +173,7 @@ export function savePlan(db: SuperAgentDatabase, origin: HostOrigin, id: string,
 export function decidePlan(db: SuperAgentDatabase, origin: HostOrigin, id: string, version: number, approve: boolean, note: string) {
   return db.withTransaction(() => {
     const row = own(db,id,origin,version), flow=readWorkflow(db,id);
-    if (row.state!=="planning" || row.question || !flow.items.length) throw new Error("当前没有待审核计划");
-    if (approve && row.mode==="enhanced" && (!flow.items.some(i=>i.role==="plan"&&i.status==="delivered") ||
-        !flow.items.some(i=>i.role==="explore"&&i.status==="delivered") || flow.items.some(i=>i.role!=="implement"&&i.status!=="delivered")))
-      throw new Error("增强流程须先交付探索结果与 Codex 技术计划 Artifact");
+    if ((row.state!=="planning" && !(row.state==="active" && !approve)) || row.question || !flow.items.length) throw new Error("当前没有待审核计划");
     if (approve && row.replan_after && !db.db.prepare(`SELECT 1 FROM workflow_assignments WHERE flow=? AND released=1 AND retired=0
       AND release_event>? AND item IN (SELECT json_extract(value,'$.id') FROM json_each(?) WHERE json_extract(value,'$.role')='plan')`)
         .get(id,row.replan_after,row.items)) throw new Error("上次技术计划已退回，请先提交修订后的计划报告");

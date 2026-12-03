@@ -1,12 +1,5 @@
 export type WorkflowMode = "ordinary" | "enhanced";
 export type WorkflowStatus = "planning" | "active" | "waiting_user" | "awaiting_acceptance" | "completed";
-export interface RoutingDefaults {
-  frontend: string;
-  backend: string;
-  search: string;
-  reviewCodex: string;
-  reviewGemini: string;
-}
 export interface AcceptanceCheck {
   id: string;
   label: string;

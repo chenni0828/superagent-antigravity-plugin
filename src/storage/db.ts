@@ -41,6 +41,9 @@ export class SuperAgentDatabase {
         this.db.exec(workflowSchema);
         this.db.exec("PRAGMA user_version=2;");
       });
+      this.db.exec('CREATE TABLE IF NOT EXISTS workflow_transfer_requests (source TEXT PRIMARY KEY REFERENCES workflow_assignments(id), profile TEXT NOT NULL, reason TEXT NOT NULL)');
+      this.db.exec('CREATE TABLE IF NOT EXISTS workflow_handoffs (source TEXT PRIMARY KEY REFERENCES workflow_assignments(id), successor TEXT UNIQUE NOT NULL REFERENCES workflow_assignments(id), report TEXT NOT NULL)');
+      this.db.exec('CREATE TABLE IF NOT EXISTS workflow_advice (run_id TEXT PRIMARY KEY REFERENCES ticket_runs(run_id), assignment TEXT NOT NULL REFERENCES workflow_assignments(id), decision TEXT NOT NULL, report TEXT NOT NULL, uri TEXT NOT NULL)');
     } catch (error) {
       this.close();
       throw error;

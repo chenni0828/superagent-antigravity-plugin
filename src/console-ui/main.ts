@@ -27,7 +27,6 @@ let epoch = 0;
 let refreshPending = false;
 let refreshRunning = false;
 let foregroundPending = false;
-let requestedEnhanced = false;
 let evidenceSampleAt = 0;
 
 function message(text: string, error = false) {
@@ -116,7 +115,6 @@ const registry = new RegistryPanelController(document.getElementById("registry-m
   onReadProfile: () => {void refresh();},
   onProbeCodex: () => save("app_probe_codex",{}),
   onProbeDsh: () => save("app_probe_dsh",{}),
-  onSaveRoutes: routes => save("app_update_routing_defaults",{scopeToken,...routes},"routes"),
   onSelectCodexCandidate: candidatePath => save("app_select_codex_candidate",{candidatePath}),
   onCreateProfile: profile => save("app_create_profile",profile),
   onDeleteProfile: id => save("app_delete_profile",{id},id),
@@ -155,27 +153,10 @@ function maintenance(data: DashboardSnapshot) {
 function modeCard(flows: DashboardSnapshot["workflows"]) {
   const flow=flows.find(f=>f.status!=="completed") ?? flows[0];
   const card=el("article","mode-card");
-  card.append(el("span","scope-label","SuperAgent"),el("h2","flow-title",flow?.mode==="enhanced" ? "增强流程" : "初始模式"));
+  card.append(el("span","scope-label","SuperAgent"),el("h2","flow-title","工作流程"));
   if(flow?.goal) card.append(el("p",undefined,flow.goal));
   if(flow?.question)card.append(el("p","status-line",flow.question));
   if(flow?.status==="awaiting_acceptance")card.append(el("p","status-line","隔离成果已就绪，请在原对话完成终验。"));
-  if(flow?.mode!=="enhanced"){
-    if(app.getHostCapabilities()?.message) {
-      const start=button(requestedEnhanced ? "已送达原对话" : "进入增强流程","btn");
-      start.disabled = requestedEnhanced;
-      start.onclick=async ()=>{
-        if (requestedEnhanced) return;
-        requestedEnhanced = start.disabled = true;
-        const requestEpoch = epoch;
-        const sent = await requestMain("为当前 SuperAgent 会话进入增强流程。");
-        if (epoch === requestEpoch) {
-          requestedEnhanced = sent;
-          modeCard(flows);
-        }
-      };
-      card.append(start);
-    } else card.append(el("p","muted","在原对话输入“进入增强流程”即可启动。"));
-  }
   if(!flowView.firstElementChild?.isEqualNode(card))flowView.replaceChildren(card);
 }
 
@@ -239,7 +220,7 @@ async function refresh(background=false) {
     }
     snapshot=data;
     const currentFlow=data.workflows.find(f=>f.status!=="completed") ?? data.workflows[0];
-    scopeLabel.textContent=surface==="global" ? "全部仓库" : "本次会话 · "+(currentFlow?.mode==="enhanced" ? "增强流程" : "初始模式");
+    scopeLabel.textContent=surface==="global" ? "全部仓库" : "本次会话 · "+("工作流程");
     if(view==="workflow") board.render(data,background);
     else {
       registry.render(data,background);
@@ -273,7 +254,6 @@ app.ontoolresult=result=>{
     registry.reset();
     operations.replaceChildren();
     flowView.replaceChildren(el("p","empty","正在读取本次会话…"));
-    requestedEnhanced=false;
     evidenceSampleAt=0;
     revision=undefined;
   }

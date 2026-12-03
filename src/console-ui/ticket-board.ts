@@ -243,7 +243,7 @@ export class TicketBoardController {
   private flow(panel: HTMLElement, f: Flow, shot: DashboardSnapshot) {
     const head = el("header", "flow-head");
     const meta = el("div", "flow-meta");
-    meta.append(el("span", "badge", f.mode === "enhanced" ? "增强流程" : "初始模式"), el("span", "muted", flowLabel(f)));
+    meta.append(el("span", "badge", "工作流程"), el("span", "muted", flowLabel(f)));
     if (f.version > 0) meta.append(el("span", "muted", "计划 v" + f.version));
     head.append(meta, el("h1", "flow-title", f.goal || "会话规划"));
     const progress = el("progress"); progress.max = Math.max(1,f.items.length); progress.value = f.items.filter(i => i.status === "delivered").length;

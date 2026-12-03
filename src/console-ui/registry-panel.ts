@@ -24,7 +24,6 @@ export interface RegistryPanelCallbacks {
   onReadProfile: () => void;
   onProbeCodex: () => Promise<boolean>;
   onProbeDsh: () => Promise<boolean>;
-  onSaveRoutes: (routes: DashboardSnapshot["routingDefaults"]) => Promise<boolean>;
   onSelectCodexCandidate: (candidatePath: string) => Promise<boolean>;
   onCreateProfile: (profile: {
     id: string;
@@ -106,7 +105,6 @@ export class RegistryPanelController {
   private latestSnapshot: DashboardSnapshot | null = null;
   private createFormOpen = false;
   private editing: string | null = null;
-  private routesDraft: DashboardSnapshot["routingDefaults"] | null = null;
   private createDraft: NewProfileDraft = {
     id: "",
     name: "",
@@ -122,7 +120,7 @@ export class RegistryPanelController {
   ) {}
 
   public isDirty(): boolean {
-    return this.globalDraft !== null || this.routesDraft !== null || this.profileDrafts.size > 0 || this.createFormOpen;
+    return this.globalDraft !== null || this.profileDrafts.size > 0 || this.createFormOpen;
   }
   get editingProfileId() { return this.editing ?? undefined; }
 
@@ -132,7 +130,7 @@ export class RegistryPanelController {
     this.expandedDetails.clear();
     this.closeCreateForm();
     this.confirmingDeleteId = null;
-    this.editing=null;this.routesDraft=null;
+    this.editing=null;
     this.mount.replaceChildren();
   }
 
@@ -144,8 +142,6 @@ export class RegistryPanelController {
   public clearDraft(cardKey: "global" | string): void {
     if (cardKey === "global") {
       this.globalDraft = null;
-    } else if (cardKey === "routes") {
-      this.routesDraft=null;
     } else {
       this.profileDrafts.delete(cardKey);
     }
@@ -240,38 +236,9 @@ export class RegistryPanelController {
         editor.append(cell);profileGrid.append(editor);
       }
     }
-    profileGroup.append(profileGrid,this.routing(snapshot));
+    profileGroup.append(profileGrid);
     this.mount.append(profileGroup);
     if (focusId) this.mount.querySelector<HTMLElement>('[data-edit="'+CSS.escape(focusId)+'"]')?.focus({preventScroll:true});
-  }
-
-  private routing(snapshot: DashboardSnapshot) {
-    const group=el("section","panel route-settings");
-    group.append(panelTitle("默认派单"));
-    const draft={...snapshot.routingDefaults,...this.routesDraft};
-    const options=el("div","field-grid");
-    const labels = {frontend:"前端实施",backend:"后端实施",search:"搜索与探索",reviewCodex:"审查 Codex 的改动",reviewGemini:"审查 Gemini 的改动"};
-    const save=button("保存默认派单","btn btn-primary");save.hidden=!this.routesDraft;
-    for(const key of Object.keys(labels) as (keyof typeof labels)[]){
-      const select=el("select");
-      const profiles=snapshot.profiles.filter(p=>p.enabled && (key==="frontend" || key==="backend" ?
-        p.engine==="codex_cli" || (p.engine==="gemini_subagent" && p.writable) :
-        key==="search" ? p.engine!=="gemini_subagent" : p.engine!=="dsh_cli"));
-      for(const p of profiles)select.add(new Option(p.name+" · "+harnessNames[p.engine],p.id));
-      if(draft[key] && !profiles.some(p=>p.id===draft[key])){
-        const current=snapshot.profiles.find(p=>p.id===draft[key]);
-        const saved=new Option((current?.name || draft[key])+"（待配置）",draft[key]); saved.disabled=true;select.add(saved);
-      }
-      select.value=draft[key];
-      select.onchange=()=>{
-        draft[key]=select.value;
-        this.routesDraft={...draft};
-        save.hidden=false;
-      };
-      options.append(field(labels[key],select));
-    }
-    bindAsync(save,async()=>{await this.callbacks.onSaveRoutes(draft);});
-    group.append(options,save);return group;
   }
 
   private renderCodexProbePanel(snapshot: DashboardSnapshot): HTMLElement {

@@ -3,9 +3,9 @@ import type { CompletionNotification, CompletionStatus, TicketRecord, TicketRunR
 import type { SuperAgentDatabase } from "../storage/db.js";
 
 const nextStep: Record<CompletionStatus, string> = {
-  review_required: "按阶段派发独立审查，依据证据放行或返工。",
+  review_required: "请主对话审查阶段结果，依据证据放行或返工。需要第二份意见时可另行指派审查。",
   needs_input: "主对话先核对需求和授权，仅将确需用户决定的取舍登记为待决问题。",
-  blocked: "核对本轮能力证据和责任方。由交付服务合并，环境故障派给具备能力的执行者。",
+  blocked: "核对本轮报告和证据，登记阶段指导后续做、补验或交接。",
   out_of_scope: "按原授权重新分派，涉及范围变更时在原对话核对。",
   ready: "请核对本轮结果并按交付类型收尾。",
   failed: "从失败阶段和证据恢复，记录下一处理方。",

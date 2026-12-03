@@ -151,10 +151,10 @@ function verifyHostDeliveryWorkspace(repo: string, worktree: string, base: strin
   }
 }
 
-export function freezeTicketCandidate(ticket: TicketRecord, allowBlockedForValidation = false): { candidateSha: string; snapshotHash: string } {
+export function freezeTicketCandidate(ticket: TicketRecord, allowBlockedForValidation = false, stoppedHandoff = false): { candidateSha: string; snapshotHash: string } {
   const { worktreePath, branchName, baseCommitSha } = ticket;
   if (ticket.deliverableKind !== "changes" || ticket.activeRunId ||
-      !(["review_required", "ready"].includes(ticket.status) || allowBlockedForValidation && ticket.status === "blocked") || !worktreePath) {
+      !(["review_required", "ready"].includes(ticket.status) || allowBlockedForValidation && ticket.status === "blocked" || stoppedHandoff && ["stopped","failed","needs_input","out_of_scope"].includes(ticket.status)) || !worktreePath) {
     throw new Error("仅能冻结已完成实施轮次的托管代码工单。");
   }
   const external = ticket.engine === "gemini_subagent";

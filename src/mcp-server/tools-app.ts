@@ -59,7 +59,7 @@ export function registerAppOnlyTools(
       const scope = { surface: surface as PanelSurface, conversationId };
       const token = issuePanelScope(ctx.storage, scope);
       const flows = surface === "global" ? [] : listWorkflows(ctx.storage, conversationId!, 1);
-      const mode = flows[0]?.mode === "enhanced" ? "增强流程" : "初始模式";
+      const mode = "工作流程";
       return {
         content: [{ type: "text", text: surface === "global" ? "已打开 SuperAgent 全屏流程。" : "当前会话 · " + mode }],
         structuredContent: { surface, bound: true, scopeToken: token, initialTicketId: args.selectedTicketId, workflows: flows },
@@ -87,14 +87,6 @@ export function registerAppOnlyTools(
   }, async args => {
     const page = panelEvents(ctx,resolvePanelScope(ctx.storage,args.scopeToken),args);
     return {content:[],structuredContent:{...page}};
-  });
-
-  registerAppTool(server, "app_update_routing_defaults", {
-    title: "保存默认派单", inputSchema: {scopeToken,frontend:z.string(),backend:z.string(),search:z.string(),
-      reviewCodex:z.string(),reviewGemini:z.string()}, _meta: APP_ONLY_META,
-  }, async ({scopeToken: token,...routes}) => {
-    requireSettings(token);
-    return {content:[],structuredContent:{routingDefaults:ctx.registry.updateRoutingDefaults(routes)}};
   });
 
   registerAppTool(server, "app_get_check_evidence", {

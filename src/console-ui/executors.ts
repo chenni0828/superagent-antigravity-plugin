@@ -1,5 +1,5 @@
 import type { DashboardSnapshot } from "../mcp-server/context.js";
-import { GEMINI_MODEL_TIERS, type WorkerEngine, type WorkerProfile } from "../shared/types.js";
+import { type WorkerEngine, type WorkerProfile } from "../shared/types.js";
 import { el } from "./dom.js";
 
 export const harnessNames: Record<WorkerEngine,string> = {
@@ -29,8 +29,8 @@ export function modelPicker(engine: WorkerEngine, model: string, data: Dashboard
   const select=el("select");
   if(engine==="gemini_subagent") {
     const reported = data.hostModels ?? [];
-    const options = new Set(["inherit", ...(reported.length ? reported : GEMINI_MODEL_TIERS)]);
-    for (const id of options) select.add(new Option(id==="inherit" ? "跟随主对话" : (reported.length ? "" : "兼容档位 · ")+id,id));
+    const options = new Set(["inherit", ...reported]);
+    for (const id of options) select.add(new Option(id==="inherit" ? "跟随主对话" : id,id));
     if (model && !options.has(model)) {
       const saved = new Option(model+"（当前目录未列出）",model);
       saved.disabled=true;
